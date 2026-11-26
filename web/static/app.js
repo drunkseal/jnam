@@ -40,6 +40,31 @@ const btnRestart = document.getElementById('btn-restart');
 
 const patchbayStrip = document.getElementById('patchbay-strip');
 
+// Matrix node & wire fallbacks (prevents ReferenceError on dynamically rendered matrix)
+const nodeIn = document.getElementById('node-in');
+const wireDrive = document.getElementById('wire-drive');
+const nodeDrive = document.getElementById('node-drive');
+const chainDriveState = document.getElementById('chain-drive-state');
+const wireNam = document.getElementById('wire-nam');
+const nodeNam = document.getElementById('node-nam');
+const chainNamName = document.getElementById('chain-nam-name');
+const wireCab = document.getElementById('wire-cab');
+const nodeCab = document.getElementById('node-cab');
+const chainCabState = document.getElementById('chain-cab-state');
+const wireDelay = document.getElementById('wire-delay');
+const nodeDelay = document.getElementById('node-delay');
+const chainDelayState = document.getElementById('chain-delay-state');
+const wireReverb = document.getElementById('wire-reverb');
+const nodeReverb = document.getElementById('node-reverb');
+const chainReverbState = document.getElementById('chain-reverb-state');
+const wireOut = document.getElementById('wire-out');
+const nodeOut = document.getElementById('node-out');
+const chainInLabel = document.getElementById('chain-in-label');
+const chainOutLabel = document.getElementById('chain-out-label');
+const badgeFxDrive = document.getElementById('badge-fx-drive');
+const badgeFxDelay = document.getElementById('badge-fx-delay');
+const badgeFxReverb = document.getElementById('badge-fx-reverb');
+
 // Modular Pedalboard Elements
 const pedalboardSlotsContainer = document.getElementById('pedalboard-slots-container');
 const badgePedalCount = document.getElementById('badge-pedal-count');
@@ -195,7 +220,7 @@ function renderStatus(data) {
   }
 
   // Signal Routing Wires & Static Nodes
-  const allWires = [wireDrive, wireNam, wireCab, wireDelay, wireReverb, wireOut];
+  const allWires = [wireDrive, wireNam, wireCab, wireDelay, wireReverb, wireOut].filter(Boolean);
   allWires.forEach(w => {
     if (w) w.classList.toggle('active', isRunning);
   });
@@ -1783,9 +1808,9 @@ function renderSignalRoutingMatrix() {
   const patchbayStrip = document.getElementById('patchbay-strip');
   if (!patchbayStrip) return;
 
-  const isRunning = currentStatus && currentStatus.services && currentStatus.services.jack && currentStatus.services.rig;
-  const hw = (currentStatus && currentStatus.hardware) || {};
-  const model = (currentStatus && currentStatus.model) || {};
+  const isRunning = !!(currentStatus && (currentStatus.jack_running || (currentStatus.services && currentStatus.services.jack)) && (currentStatus.rig_running || (currentStatus.services && currentStatus.services.rig)));
+  const hw = (currentStatus && (currentStatus.audio_hardware || currentStatus.hardware)) || {};
+  const model = (currentStatus && (currentStatus.current_model || currentStatus.model)) || {};
   const cab = (currentStatus && currentStatus.cab) || {};
   const slots = (pedalboardState && pedalboardState.slots) || [];
 
