@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-JNAM Web Controller - Lightweight, zero-dependency REST & Web UI server for JNAM.
-Includes Audio Device, Input/Output Routing, and Real-Time Pitch Detection Tuner.
+JNAM Web Controller - Modern, High-Performance Asynchronous Controller powered by FastAPI & Uvicorn.
+Includes Audio Device, Input/Output Routing, Modular LV2 Pedalboard, and Real-Time Pitch Detection Tuner.
 """
 import os
 import re
@@ -12,8 +12,12 @@ import time
 import subprocess
 import pedalboard
 import plugins
-from http.server import HTTPServer, BaseHTTPRequestHandler
-import urllib.parse
+
+from fastapi import FastAPI, Request, HTTPException
+from fastapi.responses import JSONResponse, StreamingResponse, FileResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.middleware.cors import CORSMiddleware
+import uvicorn
 
 NAM_DIR = os.environ.get("JNAM_DIR", os.path.expanduser("~/nam"))
 MODELS_DIR = os.path.join(NAM_DIR, "models")
@@ -33,7 +37,7 @@ DRIVE_FIFO = "/tmp/nam_drive.fifo"
 DELAY_FIFO = "/tmp/nam_delay.fifo"
 REVERB_FIFO = "/tmp/nam_reverb.fifo"
 METRONOME_FIFO = "/tmp/nam_metronome.fifo"
-STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
+STATIC_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "static")
 
 DEFAULT_FX = {
     "drive": {
@@ -78,23 +82,29 @@ state_cache = {
 tuner_process = None
 metronome_process = None
 
+
 def get_models():
     return sorted(glob.glob(os.path.join(MODELS_DIR, "**/*.nam"), recursive=True))
 
+
 def get_irs():
     return sorted(glob.glob(os.path.join(IRS_DIR, "**/*.wav"), recursive=True))
+
 
 def get_current_model():
     if os.path.islink(CURRENT_MODEL):
         return os.path.realpath(CURRENT_MODEL)
     return None
 
+
 _metadata_cache = {}
+
 
 def get_current_ir():
     if os.path.islink(CURRENT_IR):
         return os.path.realpath(CURRENT_IR)
     return None
+
 
 def get_model_metadata(model_path):
     if not model_path or not os.path.exists(model_path):
@@ -111,6 +121,7 @@ def get_model_metadata(model_path):
     except Exception:
         return {}
 
+
 def get_cab_mode():
     if os.path.exists(CAB_MODE_FILE):
         try:
@@ -120,9 +131,11 @@ def get_cab_mode():
             return "auto"
     return "auto"
 
+
 def set_cab_mode(mode):
     with open(CAB_MODE_FILE, "w") as f:
         f.write(mode.strip().lower() + "\n")
+
 
 def is_cab_effective_enabled():
     mode = get_cab_mode()
@@ -135,6 +148,7 @@ def is_cab_effective_enabled():
         meta = get_model_metadata(cur_m)
         return meta.get("gear_type") != "amp_cab"
 
+
 def get_audio_device():
     if os.path.exists(AUDIO_DEV_FILE):
         try:
@@ -146,9 +160,11 @@ def get_audio_device():
             pass
     return "auto"
 
+
 def set_audio_device(dev):
     with open(AUDIO_DEV_FILE, "w") as f:
         f.write(dev.strip() + "\n")
+
 
 def get_input_channel():
     if os.path.exists(IN_CHAN_FILE):
@@ -161,9 +177,11 @@ def get_input_channel():
             pass
     return "both"
 
+
 def set_input_channel(chan):
     with open(IN_CHAN_FILE, "w") as f:
         f.write(chan.strip().lower() + "\n")
+
 
 def get_output_channel():
     if os.path.exists(OUT_CHAN_FILE):
@@ -176,9 +194,11 @@ def get_output_channel():
             pass
     return "stereo"
 
+
 def set_output_channel(chan):
     with open(OUT_CHAN_FILE, "w") as f:
         f.write(chan.strip().lower() + "\n")
+
 
 def get_alsa_cards():
     cards = []
@@ -207,11 +227,11 @@ def get_alsa_cards():
         pass
     return cards
 
+
 def get_hardware_audio_params():
     rate = 48000
     period_size = None
     periods = 3
-    # 1. Read directly from active ALSA hw_params (zero latency impact, zero audio graph lock)
     try:
         for pcm_path in glob.glob("/proc/asound/card*/pcm0p/sub0/hw_params"):
             with open(pcm_path, "r") as f:
@@ -230,7 +250,6 @@ def get_hardware_audio_params():
     except Exception:
         pass
 
-    # 2. Try jack_bufsize if ALSA card was not parsed
     if period_size is None:
         try:
             out = subprocess.check_output(["jack_bufsize"], stderr=subprocess.DEVNULL).decode().strip()
@@ -239,7 +258,6 @@ def get_hardware_audio_params():
         except Exception:
             pass
 
-    # 3. Fallback to file or default 256
     if period_size is None and os.path.exists(BUFFER_FILE):
         try:
             with open(BUFFER_FILE, "r") as f:
@@ -260,6 +278,7 @@ def get_hardware_audio_params():
         "latency_ms": latency_ms
     }
 
+
 def set_buffer_size(size):
     try:
         size = int(size)
@@ -276,6 +295,7 @@ def set_buffer_size(size):
         pass
     return applied_live
 
+
 def get_fx_state():
     if os.path.exists(FX_FILE):
         try:
@@ -290,6 +310,7 @@ def get_fx_state():
             pass
     return {k: v.copy() for k, v in DEFAULT_FX.items()}
 
+
 def save_fx_state(state):
     try:
         os.makedirs(NAM_DIR, exist_ok=True)
@@ -297,6 +318,7 @@ def save_fx_state(state):
             json.dump(state, f, indent=2)
     except Exception:
         pass
+
 
 def send_fx_fifo(fifo_path, cmd):
     if os.path.exists(fifo_path):
@@ -308,6 +330,7 @@ def send_fx_fifo(fifo_path, cmd):
             return False
     return False
 
+
 def update_fx_params(slot, params):
     fx = get_fx_state()
     if slot not in fx:
@@ -315,7 +338,6 @@ def update_fx_params(slot, params):
     fx[slot].update(params)
     save_fx_state(fx)
 
-    # Sync to real-time plugin FIFO
     if slot == "drive":
         if "drive" in params:
             send_fx_fifo(DRIVE_FIFO, f"fslider2_ = {float(params['drive']):.6f}")
@@ -350,6 +372,7 @@ def update_fx_params(slot, params):
 
     return fx
 
+
 def generate_connections_xml(in_chan=None, out_chan=None, cab_enabled=None, fx_state=None):
     if in_chan is None:
         in_chan = get_input_channel()
@@ -377,7 +400,6 @@ def generate_connections_xml(in_chan=None, out_chan=None, cab_enabled=None, fx_s
         if dest_client_port not in clients[src_client][src_port]:
             clients[src_client][src_port].append(dest_client_port)
 
-    # 1. Inputs -> (Drive or NAM)
     if drive_on:
         for p in in_ports:
             add_conn("system", p, "drive:in")
@@ -386,7 +408,6 @@ def generate_connections_xml(in_chan=None, out_chan=None, cab_enabled=None, fx_s
         for p in in_ports:
             add_conn("system", p, "nam:input")
 
-    # 2. NAM -> (Cab or Next)
     if cab_enabled:
         add_conn("nam", "output", "cab:in")
         curr_out_l = ("cab", "out")
@@ -395,21 +416,18 @@ def generate_connections_xml(in_chan=None, out_chan=None, cab_enabled=None, fx_s
         curr_out_l = ("nam", "output")
         curr_out_r = ("nam", "output")
 
-    # 3. (Cab/NAM) -> (Delay or Next)
     if delay_on:
         add_conn(curr_out_l[0], curr_out_l[1], "delay:in")
         add_conn(curr_out_r[0], curr_out_r[1], "delay:in1")
         curr_out_l = ("delay", "out")
         curr_out_r = ("delay", "out1")
 
-    # 4. (Delay/Cab/NAM) -> (Reverb or Next)
     if reverb_on:
         add_conn(curr_out_l[0], curr_out_l[1], "reverb:in")
         add_conn(curr_out_r[0], curr_out_r[1], "reverb:in1")
         curr_out_l = ("reverb", "out")
         curr_out_r = ("reverb", "out1")
 
-    # 5. Final Stage -> Playback
     if out_chan in ["stereo", "1"]:
         add_conn(curr_out_l[0], curr_out_l[1], "system:playback_1")
     if out_chan in ["stereo", "2"]:
@@ -432,6 +450,7 @@ def generate_connections_xml(in_chan=None, out_chan=None, cab_enabled=None, fx_s
         f.write(content)
     return content
 
+
 def apply_jack_routing_live():
     in_chan = get_input_channel()
     out_chan = get_output_channel()
@@ -446,6 +465,7 @@ def apply_jack_routing_live():
         except Exception:
             pass
 
+
 def send_fifo(cmd):
     if os.path.exists(FIFO_PATH):
         try:
@@ -456,6 +476,7 @@ def send_fifo(cmd):
             return False
     return False
 
+
 def start_tuner():
     global tuner_process
     if tuner_process and tuner_process.poll() is None:
@@ -463,17 +484,14 @@ def start_tuner():
 
     state_cache["tuner_active"] = True
 
-    # 1. Silent Tuning: Disconnect audio output so open strings are muted
     for src in ["nam:output", "cab:out"]:
         for pb in ["system:playback_1", "system:playback_2"]:
             subprocess.call(["jack_disconnect", src, pb], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     send_fifo("output_level = -90.0")
 
-    # 2. Determine target input port
     in_chan = get_input_channel()
     target_port = "system:capture_1" if in_chan == "1" else "system:capture_2"
 
-    # 3. Launch tuner binary
     bin_paths = [
         "/usr/local/bin/jnam-tuner",
         "/opt/jnam/bin/jnam-tuner",
@@ -497,6 +515,7 @@ def start_tuner():
         print(f"[tuner] Failed starting tuner: {e}")
         return None
 
+
 def stop_tuner():
     global tuner_process
     state_cache["tuner_active"] = False
@@ -512,9 +531,9 @@ def stop_tuner():
                 pass
         tuner_process = None
 
-    # Restore master audio routing and volume
     apply_jack_routing_live()
     send_fifo(f"output_level = {state_cache['output_level']}")
+
 
 def ensure_metronome_running():
     global metronome_process
@@ -543,6 +562,7 @@ def ensure_metronome_running():
         print(f"[metronome] Failed starting metronome binary: {e}")
         return False
 
+
 def send_metronome_cmd(cmd):
     if not os.path.exists(METRONOME_FIFO):
         try:
@@ -556,6 +576,7 @@ def send_metronome_cmd(cmd):
         return True
     except Exception:
         return False
+
 
 def update_metronome_params(params):
     metro = state_cache.setdefault("metronome", DEFAULT_METRONOME.copy())
@@ -574,6 +595,7 @@ def update_metronome_params(params):
 
     return metro
 
+
 def stop_metronome():
     global metronome_process
     send_metronome_cmd("STOP")
@@ -589,6 +611,7 @@ def stop_metronome():
                 pass
         metronome_process = None
 
+
 def restart_service():
     for svc in ["jnam.service", "nam-rig.service"]:
         try:
@@ -603,6 +626,7 @@ def restart_service():
     except Exception:
         return False
 
+
 def restart_jack():
     for svc in ["jnam-jack.service", "jack.service"]:
         try:
@@ -612,10 +636,17 @@ def restart_jack():
                 return True
         except Exception:
             pass
-    return False
+    try:
+        subprocess.call(["sudo", "systemctl", "restart", "jack.service"])
+        restart_service()
+        return True
+    except Exception:
+        return False
+
 
 _last_cpu_time = 0.0
 _cached_cpu = (0.0, 0.0)
+
 
 def is_process_running(proc_name):
     try:
@@ -630,6 +661,7 @@ def is_process_running(proc_name):
     except Exception:
         pass
     return False
+
 
 def get_full_status():
     global _last_cpu_time, _cached_cpu
@@ -646,7 +678,6 @@ def get_full_status():
     in_chan = get_input_channel()
     out_chan = get_output_channel()
 
-    # Pre-calculated routing map (avoids jack_lsp locking the real-time audio graph)
     in_ports = []
     if in_chan in ["both", "1"]: in_ports.append("system:capture_1")
     if in_chan in ["both", "2"]: in_ports.append("system:capture_2")
@@ -656,7 +687,6 @@ def get_full_status():
         "system:playback_2": ["nam:output"]
     }
 
-    # Throttle CPU inspection to once every 5 seconds
     if now - _last_cpu_time > 5.0:
         _last_cpu_time = now
         jalv_cpu, jackd_cpu = 0.0, 0.0
@@ -727,374 +757,368 @@ def get_full_status():
     }
 
 
-class JNAMHandler(BaseHTTPRequestHandler):
-    def log_message(self, format, *args):
-        return
+# =========================================================================
+# FastAPI Application & Routes
+# =========================================================================
 
-    def send_json(self, data, code=200):
-        try:
-            body = json.dumps(data).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+app = FastAPI(title="JNAM Controller", docs_url=None, redoc_url=None)
 
-    def do_OPTIONS(self):
-        self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.end_headers()
-
-    def do_GET(self):
-        parsed = urllib.parse.urlparse(self.path)
-        path = parsed.path
-
-        if path == "/api/status":
-            self.send_json(get_full_status())
-            return
-        elif path == "/api/models":
-            models = []
-            cur_m = get_current_model()
-            for m in get_models():
-                meta = get_model_metadata(m)
-                models.append({
-                    "path": m,
-                    "filename": os.path.basename(m),
-                    "folder": os.path.basename(os.path.dirname(m)),
-                    "gear_type": meta.get("gear_type", "unknown"),
-                    "is_full_rig": meta.get("gear_type") == "amp_cab",
-                    "is_active": m == cur_m
-                })
-            self.send_json({"models": models})
-            return
-        elif path == "/api/irs":
-            irs = []
-            cur_ir = get_current_ir()
-            for ir in get_irs():
-                irs.append({
-                    "path": ir,
-                    "filename": os.path.basename(ir),
-                    "folder": os.path.basename(os.path.dirname(ir)),
-                    "is_active": ir == cur_ir
-                })
-            self.send_json({"irs": irs})
-            return
-        elif path == "/api/devices":
-            self.send_json({
-                "configured": get_audio_device(),
-                "cards": get_alsa_cards()
-            })
-            return
-        elif path == "/api/fx":
-            self.send_json(get_fx_state())
-            return
-        elif path == "/api/metronome":
-            self.send_json(state_cache.setdefault("metronome", DEFAULT_METRONOME.copy()))
-            return
-        elif path == "/api/plugins":
-            cache_file = os.path.join(NAM_DIR, "plugins_cache.json")
-            self.send_json(plugins.get_plugins_catalog(cache_file))
-            return
-        elif path == "/api/pedalboard":
-            pedalboard.ensure_all_pedals_running()
-            self.send_json(pedalboard.get_pedalboard())
-            return
-        elif path == "/api/tuner/stream":
-            # Server-Sent Events (SSE) Real-Time Pitch Data Stream
-            proc = start_tuner()
-            if not proc or not proc.stdout:
-                self.send_error(500, "Could not start tuner engine")
-                return
-
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "keep-alive")
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.end_headers()
-
-            try:
-                for line in proc.stdout:
-                    if not line:
-                        break
-                    data = f"data: {line.strip()}\n\n"
-                    self.wfile.write(data.encode("utf-8"))
-                    self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, Exception):
-                pass
-            finally:
-                stop_tuner()
-            return
-
-        if path == "/" or path == "":
-            path = "/index.html"
-        safe_rel = os.path.relpath(path, "/")
-        file_path = os.path.join(STATIC_DIR, safe_rel)
-
-        if os.path.exists(file_path) and os.path.isfile(file_path):
-            ext = os.path.splitext(file_path)[1].lower()
-            mime_types = {
-                ".html": "text/html; charset=utf-8",
-                ".css": "text/css; charset=utf-8",
-                ".js": "application/javascript; charset=utf-8",
-                ".json": "application/json",
-                ".svg": "image/svg+xml",
-                ".png": "image/png"
-            }
-            content_type = mime_types.get(ext, "application/octet-stream")
-            try:
-                with open(file_path, "rb") as f:
-                    content = f.read()
-                self.send_response(200)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(len(content)))
-                self.end_headers()
-                self.wfile.write(content)
-                return
-            except Exception as e:
-                self.send_error(500, str(e))
-                return
-
-        self.send_error(404, "File Not Found")
-
-    def do_POST(self):
-        parsed = urllib.parse.urlparse(self.path)
-        path = parsed.path
-
-        content_len = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(content_len).decode("utf-8") if content_len > 0 else "{}"
-        try:
-            req_data = json.loads(body)
-        except Exception:
-            req_data = {}
-
-        if path == "/api/model":
-            target = req_data.get("path")
-            if not target:
-                name = req_data.get("name", "").lower()
-                for m in get_models():
-                    if name in m.lower():
-                        target = m
-                        break
-            if target and os.path.exists(target):
-                if os.path.lexists(CURRENT_MODEL):
-                    os.remove(CURRENT_MODEL)
-                os.symlink(target, CURRENT_MODEL)
-                restart_service()
-                self.send_json({"success": True, "model": target})
-            else:
-                self.send_json({"success": False, "error": "Model not found"}, code=400)
-            return
-
-        elif path == "/api/ir":
-            target = req_data.get("path")
-            if not target:
-                name = req_data.get("name", "").lower()
-                for ir in get_irs():
-                    if name in ir.lower():
-                        target = ir
-                        break
-            if target and os.path.exists(target):
-                if os.path.lexists(CURRENT_IR):
-                    os.remove(CURRENT_IR)
-                os.symlink(target, CURRENT_IR)
-                with open(CAB_CONF, "w") as fp:
-                    fp.write(f"""/convolver/new 1 1 128 2048 1.0\n/input/name 1 in\n/output/name 1 out\n/impulse/read 1 1 1 0 0 0 1 "{CURRENT_IR}"\n""")
-                restart_service()
-                self.send_json({"success": True, "ir": target})
-            else:
-                self.send_json({"success": False, "error": "IR not found"}, code=400)
-            return
-
-        elif path == "/api/cab":
-            mode = req_data.get("mode", "auto").lower()
-            if mode in ["auto", "on", "off", "bypass"]:
-                if mode == "bypass":
-                    mode = "off"
-                set_cab_mode(mode)
-                restart_service()
-                self.send_json({"success": True, "mode": mode, "effective_active": is_cab_effective_enabled()})
-            else:
-                self.send_json({"success": False, "error": "Invalid mode"}, code=400)
-            return
-
-        elif path == "/api/routing":
-            changed_device = False
-            if "device" in req_data:
-                dev = str(req_data["device"]).strip()
-                set_audio_device(dev)
-                changed_device = True
-
-            if "input_channel" in req_data:
-                in_chan = str(req_data["input_channel"]).lower()
-                if in_chan in ["both", "1", "2"]:
-                    set_input_channel(in_chan)
-
-            if "output_channel" in req_data:
-                out_chan = str(req_data["output_channel"]).lower()
-                if out_chan in ["stereo", "1", "2"]:
-                    set_output_channel(out_chan)
-
-            if changed_device:
-                restart_jack()
-            else:
-                apply_jack_routing_live()
-
-            self.send_json({
-                "success": True,
-                "input_channel": get_input_channel(),
-                "output_channel": get_output_channel(),
-                "device": get_audio_device()
-            })
-            return
-
-        elif path == "/api/buffer":
-            buf_size = req_data.get("buffer_size")
-            try:
-                buf_size = int(buf_size)
-            except Exception:
-                buf_size = None
-            if buf_size in [64, 128, 256, 512, 1024]:
-                applied = set_buffer_size(buf_size)
-                hw_p = get_hardware_audio_params()
-                self.send_json({
-                    "success": True,
-                    "applied_live": applied,
-                    "buffer_size": hw_p["buffer_size"],
-                    "sample_rate": hw_p["sample_rate"],
-                    "latency_ms": hw_p["latency_ms"]
-                })
-            else:
-                self.send_json({"success": False, "error": "Invalid buffer size. Options: 64, 128, 256, 512, 1024"}, code=400)
-            return
-
-        elif path == "/api/fx":
-            slot = req_data.get("slot")
-            if slot in ["drive", "delay", "reverb"]:
-                changed_enabled = False
-                params = {}
-                if "enabled" in req_data:
-                    params["enabled"] = bool(req_data["enabled"])
-                    changed_enabled = True
-                for p in ["drive", "tone", "level", "time", "lfo", "dry_wet", "roomsize", "damp", "model"]:
-                    if p in req_data:
-                        params[p] = req_data[p]
-                new_fx = update_fx_params(slot, params)
-                if changed_enabled:
-                    apply_jack_routing_live()
-                self.send_json({"success": True, "fx": new_fx})
-            else:
-                self.send_json({"success": False, "error": "Invalid slot. Options: drive, delay, reverb"}, code=400)
-            return
-
-        elif path == "/api/gain":
-            channel = req_data.get("channel", "in").lower()
-            try:
-                val = float(req_data.get("value", 0.0))
-            except Exception:
-                val = 0.0
-
-            sym = "input_level" if "in" in channel else "output_level"
-            state_cache[sym] = val
-            ok = send_fifo(f"{sym} = {val}")
-            self.send_json({"success": ok, "parameter": sym, "value": val})
-            return
-
-        elif path == "/api/quality":
-            try:
-                val = float(req_data.get("value", 1.0))
-            except Exception:
-                val = 1.0
-            val = max(0.0, min(1.0, val))
-            state_cache["quality_scale"] = val
-            ok = send_fifo(f"quality_scale = {val}")
-            self.send_json({"success": ok, "parameter": "quality_scale", "value": val})
-            return
-
-        elif path == "/api/tuner/stop":
-            stop_tuner()
-            self.send_json({"success": True, "active": False})
-            return
-
-        elif path == "/api/metronome":
-            new_metro = update_metronome_params(req_data)
-            self.send_json({"success": True, "metronome": new_metro})
-            return
-
-        elif path == "/api/pedalboard/add":
-            uri = req_data.get("uri")
-            pos = req_data.get("position", "post")
-            new_slot = pedalboard.add_pedal(uri, pos)
-            apply_jack_routing_live()
-            self.send_json({"success": True, "slot": new_slot, "pedalboard": pedalboard.get_pedalboard()})
-            return
-
-        elif path == "/api/pedalboard/remove":
-            slot_id = req_data.get("id")
-            ok = pedalboard.remove_pedal(slot_id)
-            apply_jack_routing_live()
-            self.send_json({"success": ok, "pedalboard": pedalboard.get_pedalboard()})
-            return
-
-        elif path == "/api/pedalboard/reorder":
-            slot_ids = req_data.get("ids", [])
-            new_pb = pedalboard.reorder_pedals(slot_ids)
-            apply_jack_routing_live()
-            self.send_json({"success": True, "pedalboard": new_pb})
-            return
-
-        elif path == "/api/pedalboard/slot":
-            slot_id = req_data.get("id")
-            target = pedalboard.update_pedal_slot(slot_id, req_data)
-            if "enabled" in req_data or "position" in req_data:
-                apply_jack_routing_live()
-            self.send_json({"success": target is not None, "slot": target, "pedalboard": pedalboard.get_pedalboard()})
-            return
-
-        elif path == "/api/pedalboard/clear":
-            pedalboard.stop_all_pedals()
-            pb = {"slots": []}
-            pedalboard.save_pedalboard(pb)
-            apply_jack_routing_live()
-            self.send_json({"success": True, "pedalboard": pb})
-            return
-
-        elif path == "/api/service":
-            action = req_data.get("action", "restart").lower()
-            if action == "restart":
-                ok = restart_service()
-                self.send_json({"success": ok, "action": action})
-            else:
-                self.send_json({"success": False, "error": "Unsupported action"}, code=400)
-            return
-
-        self.send_error(404, "Endpoint not found")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
-def run_server(host="0.0.0.0", port=8080):
-    server = HTTPServer((host, port), JNAMHandler)
-    print(f"JNAM Web Controller running at http://{host}:{port}/")
+@app.on_event("startup")
+def startup_event():
     try:
         pedalboard.ensure_all_pedals_running()
         apply_jack_routing_live()
     except Exception as e:
         print(f"[pedalboard] Init error: {e}")
 
+
+@app.on_event("shutdown")
+def shutdown_event():
+    stop_tuner()
+    stop_metronome()
+    pedalboard.stop_all_pedals()
+
+
+@app.get("/api/status")
+def api_status():
+    return get_full_status()
+
+
+@app.get("/api/models")
+def api_models():
+    models = []
+    cur_m = get_current_model()
+    for m in get_models():
+        meta = get_model_metadata(m)
+        models.append({
+            "path": m,
+            "filename": os.path.basename(m),
+            "folder": os.path.basename(os.path.dirname(m)),
+            "gear_type": meta.get("gear_type", "unknown"),
+            "is_full_rig": meta.get("gear_type") == "amp_cab",
+            "is_active": m == cur_m
+        })
+    return {"models": models}
+
+
+@app.get("/api/irs")
+def api_irs():
+    irs = []
+    cur_ir = get_current_ir()
+    for ir in get_irs():
+        irs.append({
+            "path": ir,
+            "filename": os.path.basename(ir),
+            "folder": os.path.basename(os.path.dirname(ir)),
+            "is_active": ir == cur_ir
+        })
+    return {"irs": irs}
+
+
+@app.get("/api/devices")
+def api_devices():
+    return {
+        "configured": get_audio_device(),
+        "cards": get_alsa_cards()
+    }
+
+
+@app.get("/api/fx")
+def api_fx():
+    return get_fx_state()
+
+
+@app.get("/api/metronome")
+def api_metronome():
+    return state_cache.setdefault("metronome", DEFAULT_METRONOME.copy())
+
+
+@app.get("/api/plugins")
+def api_plugins():
+    cache_file = os.path.join(NAM_DIR, "plugins_cache.json")
+    return plugins.get_plugins_catalog(cache_file)
+
+
+@app.get("/api/pedalboard")
+def api_pedalboard():
+    pedalboard.ensure_all_pedals_running()
+    return pedalboard.get_pedalboard()
+
+
+@app.get("/api/tuner/stream")
+def api_tuner_stream():
+    proc = start_tuner()
+    if not proc or not proc.stdout:
+        raise HTTPException(status_code=500, detail="Could not start tuner engine")
+
+    def event_stream():
+        try:
+            for line in proc.stdout:
+                if not line:
+                    break
+                yield f"data: {line.strip()}\n\n"
+        except Exception:
+            pass
+        finally:
+            stop_tuner()
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "Access-Control-Allow-Origin": "*"
+        }
+    )
+
+
+@app.post("/api/model")
+async def api_set_model(req: Request):
+    req_data = await req.json()
+    target = req_data.get("path")
+    if not target:
+        name = req_data.get("name", "").lower()
+        for m in get_models():
+            if name in m.lower():
+                target = m
+                break
+    if target and os.path.exists(target):
+        if os.path.lexists(CURRENT_MODEL):
+            os.remove(CURRENT_MODEL)
+        os.symlink(target, CURRENT_MODEL)
+        restart_service()
+        return {"success": True, "model": target}
+    raise HTTPException(status_code=400, detail="Model not found")
+
+
+@app.post("/api/ir")
+async def api_set_ir(req: Request):
+    req_data = await req.json()
+    target = req_data.get("path")
+    if not target:
+        name = req_data.get("name", "").lower()
+        for ir in get_irs():
+            if name in ir.lower():
+                target = ir
+                break
+    if target and os.path.exists(target):
+        if os.path.lexists(CURRENT_IR):
+            os.remove(CURRENT_IR)
+        os.symlink(target, CURRENT_IR)
+        with open(CAB_CONF, "w") as fp:
+            fp.write(f"""/convolver/new 1 1 128 2048 1.0\n/input/name 1 in\n/output/name 1 out\n/impulse/read 1 1 1 0 0 0 1 "{CURRENT_IR}"\n""")
+        restart_service()
+        return {"success": True, "ir": target}
+    raise HTTPException(status_code=400, detail="IR not found")
+
+
+@app.post("/api/cab")
+async def api_set_cab(req: Request):
+    req_data = await req.json()
+    mode = req_data.get("mode", "auto").lower()
+    if mode in ["auto", "on", "off", "bypass"]:
+        if mode == "bypass":
+            mode = "off"
+        set_cab_mode(mode)
+        restart_service()
+        return {"success": True, "mode": mode, "effective_active": is_cab_effective_enabled()}
+    raise HTTPException(status_code=400, detail="Invalid mode")
+
+
+@app.post("/api/routing")
+async def api_set_routing(req: Request):
+    req_data = await req.json()
+    changed_device = False
+    if "device" in req_data:
+        dev = str(req_data["device"]).strip()
+        set_audio_device(dev)
+        changed_device = True
+
+    if "input_channel" in req_data:
+        in_chan = str(req_data["input_channel"]).lower()
+        if in_chan in ["both", "1", "2"]:
+            set_input_channel(in_chan)
+
+    if "output_channel" in req_data:
+        out_chan = str(req_data["output_channel"]).lower()
+        if out_chan in ["stereo", "1", "2"]:
+            set_output_channel(out_chan)
+
+    if changed_device:
+        restart_jack()
+    else:
+        apply_jack_routing_live()
+
+    return {
+        "success": True,
+        "input_channel": get_input_channel(),
+        "output_channel": get_output_channel(),
+        "device": get_audio_device()
+    }
+
+
+@app.post("/api/buffer")
+async def api_set_buffer(req: Request):
+    req_data = await req.json()
+    buf_size = req_data.get("buffer_size")
     try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nStopping JNAM Web Controller...")
-        stop_tuner()
-        stop_metronome()
-        pedalboard.stop_all_pedals()
-        server.server_close()
+        buf_size = int(buf_size)
+    except Exception:
+        buf_size = None
+    if buf_size in [64, 128, 256, 512, 1024]:
+        applied = set_buffer_size(buf_size)
+        hw_p = get_hardware_audio_params()
+        return {
+            "success": True,
+            "applied_live": applied,
+            "buffer_size": hw_p["buffer_size"],
+            "sample_rate": hw_p["sample_rate"],
+            "latency_ms": hw_p["latency_ms"]
+        }
+    raise HTTPException(status_code=400, detail="Invalid buffer size. Options: 64, 128, 256, 512, 1024")
+
+
+@app.post("/api/fx")
+async def api_set_fx(req: Request):
+    req_data = await req.json()
+    slot = req_data.get("slot")
+    if slot in ["drive", "delay", "reverb"]:
+        changed_enabled = False
+        params = {}
+        if "enabled" in req_data:
+            params["enabled"] = bool(req_data["enabled"])
+            changed_enabled = True
+        for p in ["drive", "tone", "level", "time", "lfo", "dry_wet", "roomsize", "damp", "model"]:
+            if p in req_data:
+                params[p] = req_data[p]
+        new_fx = update_fx_params(slot, params)
+        if changed_enabled:
+            apply_jack_routing_live()
+        return {"success": True, "fx": new_fx}
+    raise HTTPException(status_code=400, detail="Invalid slot. Options: drive, delay, reverb")
+
+
+@app.post("/api/gain")
+async def api_set_gain(req: Request):
+    req_data = await req.json()
+    channel = req_data.get("channel", "in").lower()
+    try:
+        val = float(req_data.get("value", 0.0))
+    except Exception:
+        val = 0.0
+
+    sym = "input_level" if "in" in channel else "output_level"
+    state_cache[sym] = val
+    ok = send_fifo(f"{sym} = {val}")
+    return {"success": ok, "parameter": sym, "value": val}
+
+
+@app.post("/api/quality")
+async def api_set_quality(req: Request):
+    req_data = await req.json()
+    try:
+        val = float(req_data.get("value", 1.0))
+    except Exception:
+        val = 1.0
+    val = max(0.0, min(1.0, val))
+    state_cache["quality_scale"] = val
+    ok = send_fifo(f"quality_scale = {val}")
+    return {"success": ok, "parameter": "quality_scale", "value": val}
+
+
+@app.post("/api/tuner/stop")
+def api_tuner_stop():
+    stop_tuner()
+    return {"success": True, "active": False}
+
+
+@app.post("/api/metronome")
+async def api_set_metronome(req: Request):
+    req_data = await req.json()
+    new_metro = update_metronome_params(req_data)
+    return {"success": True, "metronome": new_metro}
+
+
+@app.post("/api/pedalboard/add")
+async def api_pedalboard_add(req: Request):
+    req_data = await req.json()
+    uri = req_data.get("uri")
+    pos = req_data.get("position", "post")
+    new_slot = pedalboard.add_pedal(uri, pos)
+    apply_jack_routing_live()
+    return {"success": True, "slot": new_slot, "pedalboard": pedalboard.get_pedalboard()}
+
+
+@app.post("/api/pedalboard/remove")
+async def api_pedalboard_remove(req: Request):
+    req_data = await req.json()
+    slot_id = req_data.get("id")
+    ok = pedalboard.remove_pedal(slot_id)
+    apply_jack_routing_live()
+    return {"success": ok, "pedalboard": pedalboard.get_pedalboard()}
+
+
+@app.post("/api/pedalboard/reorder")
+async def api_pedalboard_reorder(req: Request):
+    req_data = await req.json()
+    slot_ids = req_data.get("ids", [])
+    new_pb = pedalboard.reorder_pedals(slot_ids)
+    apply_jack_routing_live()
+    return {"success": True, "pedalboard": new_pb}
+
+
+@app.post("/api/pedalboard/slot")
+async def api_pedalboard_slot(req: Request):
+    req_data = await req.json()
+    slot_id = req_data.get("id")
+    target = pedalboard.update_pedal_slot(slot_id, req_data)
+    if "enabled" in req_data or "position" in req_data:
+        apply_jack_routing_live()
+    return {"success": target is not None, "slot": target, "pedalboard": pedalboard.get_pedalboard()}
+
+
+@app.post("/api/pedalboard/clear")
+def api_pedalboard_clear():
+    pedalboard.stop_all_pedals()
+    pb = {"slots": []}
+    pedalboard.save_pedalboard(pb)
+    apply_jack_routing_live()
+    return {"success": True, "pedalboard": pb}
+
+
+@app.post("/api/service")
+async def api_set_service(req: Request):
+    req_data = await req.json()
+    action = req_data.get("action", "restart").lower()
+    if action == "restart":
+        ok = restart_service()
+        return {"success": ok, "action": action}
+    raise HTTPException(status_code=400, detail="Unsupported action")
+
+
+# Serve static web frontend
+if os.path.exists(STATIC_DIR):
+    @app.get("/")
+    def get_index():
+        return FileResponse(os.path.join(STATIC_DIR, "index.html"))
+
+    app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
+
+
+def run_server(host="0.0.0.0", port=8080):
+    print(f"JNAM Web Controller (FastAPI/Uvicorn) running at http://{host}:{port}/")
+    uvicorn.run(app, host=host, port=port, log_level="warning")
+
 
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8080
