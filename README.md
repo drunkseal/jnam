@@ -49,4 +49,4 @@ jnam restart                # Restart the audio pipeline
 
 ## License
 
-MIT License. See LICENSE for details.
+GNU General Public License v3.0 (GPL-3.0-only). See [LICENSE](LICENSE) for details.
