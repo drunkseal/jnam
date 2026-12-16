@@ -44,22 +44,47 @@ pub struct AppState {
     pub dsp: Mutex<DspState>,
     pub metronome_state: Mutex<MetronomeState>,
     pub cpu_cache: Mutex<CpuCache>,
+    /// Serializes all state changes that touch pedalboard files and JACK routing.
+    pub control: Mutex<()>,
 }
 
 impl AppState {
     pub fn new(config: Config) -> Self {
+        let dsp = fs::read_to_string(&config.dsp_file)
+            .ok()
+            .and_then(|s| serde_json::from_str::<DspState>(&s).ok())
+            .unwrap_or_default();
+        let metronome_state = fs::read_to_string(&config.metronome_file)
+            .ok()
+            .and_then(|s| serde_json::from_str::<MetronomeState>(&s).ok())
+            .unwrap_or_default();
+
         Self {
             pedalboard: Arc::new(PedalboardManager::new()),
             metronome: Arc::new(MetronomeManager::new()),
             tuner: Arc::new(TunerManager::new()),
-            dsp: Mutex::new(DspState::default()),
-            metronome_state: Mutex::new(MetronomeState::default()),
+            dsp: Mutex::new(dsp),
+            metronome_state: Mutex::new(metronome_state),
             cpu_cache: Mutex::new(CpuCache {
                 last_checked: Instant::now() - std::time::Duration::from_secs(10),
                 jalv_cpu: 0.0,
                 jackd_cpu: 0.0,
             }),
+            control: Mutex::new(()),
             config,
+        }
+    }
+
+    pub fn save_dsp_state(&self) {
+        let dsp = self.dsp.lock().unwrap().clone();
+        if let Ok(s) = serde_json::to_string_pretty(&dsp) {
+            crate::fsutil::write_atomic(&self.config.dsp_file, &s);
+        }
+    }
+
+    pub fn save_metronome_state(&self, m: &MetronomeState) {
+        if let Ok(s) = serde_json::to_string_pretty(m) {
+            crate::fsutil::write_atomic(&self.config.metronome_file, &s);
         }
     }
 
@@ -115,11 +140,8 @@ impl AppState {
     }
 
     pub fn save_fx_state(&self, fx: &serde_json::Value) {
-        if let Some(parent) = self.config.fx_file.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         if let Ok(s) = serde_json::to_string_pretty(fx) {
-            let _ = fs::write(&self.config.fx_file, s);
+            crate::fsutil::write_atomic(&self.config.fx_file, &s);
         }
     }
 
@@ -330,51 +352,127 @@ pub fn is_process_running(proc_name: &str) -> bool {
     false
 }
 
-pub fn restart_service() -> bool {
-    for svc in ["jnam.service", "nam-rig.service"] {
-        if let Ok(s) = Command::new("systemctl")
-            .args(["is-active", "--quiet", svc])
-            .status()
-        {
-            if s.success() {
-                let _ = Command::new("sudo")
-                    .args(["systemctl", "restart", svc])
-                    .status();
-                return true;
-            }
-        }
-    }
-    let status = Command::new("sudo")
-        .args(["systemctl", "restart", "nam-rig.service"])
-        .status();
-    match status {
-        Ok(s) => s.success(),
-        Err(_) => false,
+fn unit_exists(svc: &str) -> bool {
+    Command::new("systemctl")
+        .args(["cat", svc])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn rig_unit() -> &'static str {
+    if unit_exists("nam-rig.service") {
+        "nam-rig.service"
+    } else {
+        "jnam.service"
     }
 }
 
-pub fn restart_jack() -> bool {
-    for svc in ["jnam-jack.service", "jack.service"] {
-        if let Ok(s) = Command::new("systemctl")
-            .args(["is-active", "--quiet", svc])
-            .status()
-        {
-            if s.success() {
-                let _ = Command::new("sudo")
-                    .args(["systemctl", "restart", svc])
-                    .status();
-                restart_service();
-                return true;
-            }
-        }
-    }
-    let status = Command::new("sudo")
-        .args(["systemctl", "restart", "jack.service"])
-        .status();
-    if status.map(|s| s.success()).unwrap_or(false) {
-        restart_service();
-        true
+fn jack_unit() -> &'static str {
+    if unit_exists("jack.service") {
+        "jack.service"
     } else {
-        false
+        "jnam-jack.service"
+    }
+}
+
+pub fn is_unit_active(svc: &str) -> bool {
+    Command::new("systemctl")
+        .args(["is-active", "--quiet", svc])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+pub fn is_jack_service_active() -> bool {
+    is_unit_active(jack_unit())
+}
+
+pub fn is_rig_service_active() -> bool {
+    is_unit_active(rig_unit())
+}
+
+fn systemctl_sudo(action: &str, svc: &str) -> bool {
+    Command::new("sudo")
+        .args(["systemctl", action, svc])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Start JACK if it is not running.
+pub fn ensure_jack_started() -> bool {
+    if is_jack_service_active() {
+        return true;
+    }
+    systemctl_sudo("start", jack_unit())
+}
+
+/// Start or restart JACK and the rig. Used by the web UI restart button.
+pub fn start_or_restart_service() -> bool {
+    if !ensure_jack_started() {
+        return false;
+    }
+    systemctl_sudo("restart", rig_unit())
+}
+
+/// Restart the rig only if it is running. Do nothing when the audio stack is stopped.
+pub fn restart_service_if_active() -> bool {
+    if is_rig_service_active() {
+        systemctl_sudo("restart", rig_unit())
+    } else {
+        true
+    }
+}
+
+/// Stop the rig first, then JACK.
+pub fn stop_audio_stack() -> bool {
+    let rig_ok = systemctl_sudo("stop", rig_unit());
+    let jack_ok = systemctl_sudo("stop", jack_unit());
+    rig_ok && jack_ok
+}
+
+pub fn poweroff_system() -> bool {
+    Command::new("sudo")
+        .args(["systemctl", "poweroff"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Send the saved input/output gain and quality values to the NAM process.
+/// Waits a short time for the control FIFO to exist after a service restart.
+pub fn apply_dsp_state(state: &AppState) {
+    let dsp = state.dsp.lock().unwrap().clone();
+    let fifo = Path::new(crate::fifo::FIFO_PATH);
+    for _ in 0..100 {
+        if fifo.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if !fifo.exists() {
+        return;
+    }
+    send_fifo(crate::fifo::FIFO_PATH, &format!("input_level = {}", dsp.input_level));
+    send_fifo(crate::fifo::FIFO_PATH, &format!("output_level = {}", dsp.output_level));
+    send_fifo(crate::fifo::FIFO_PATH, &format!("quality_scale = {}", dsp.quality_scale));
+}
+
+/// Restart JACK if it is running, and restart the rig only if it was running too.
+pub fn restart_jack() -> bool {
+    if !is_jack_service_active() {
+        return true;
+    }
+    let rig_active = is_rig_service_active();
+    if !systemctl_sudo("restart", jack_unit()) {
+        return false;
+    }
+    if rig_active {
+        systemctl_sudo("restart", rig_unit())
+    } else {
+        true
     }
 }

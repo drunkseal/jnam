@@ -1,6 +1,7 @@
 mod audio;
 mod config;
 mod fifo;
+mod fsutil;
 mod metronome;
 mod models;
 mod pedalboard;
@@ -8,14 +9,14 @@ mod plugins;
 mod state;
 mod tuner;
 
-use axum::extract::{Json, State};
+use axum::extract::{DefaultBodyLimit, Json, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use config::Config;
-use state::{restart_jack, restart_service, AppState};
+use state::{restart_jack, restart_service_if_active, start_or_restart_service, stop_audio_stack, AppState};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tower_http::cors::{Any, CorsLayer};
@@ -23,6 +24,11 @@ use tower_http::services::ServeDir;
 
 #[tokio::main]
 async fn main() {
+    // Never let libjack start a temporary JACK server when the real server is not ready.
+    unsafe {
+        std::env::set_var("JACK_NO_START_SERVER", "1");
+    }
+
     let port: u16 = std::env::args()
         .nth(1)
         .and_then(|p| p.parse().ok())
@@ -34,27 +40,10 @@ async fn main() {
 
     let state = Arc::new(AppState::new(config.clone()));
 
-    // Startup initialization
+    // Startup initialization (wait for JACK, restart pedals, apply routing and saved levels)
     let state_init = state.clone();
-    tokio::task::spawn_blocking(move || {
-        state_init
-            .pedalboard
-            .ensure_all_pedals_running(&state_init.config.pedalboard_file);
-        let in_chan = audio::get_input_channel(&state_init.config.in_chan_file);
-        let out_chan = audio::get_output_channel(&state_init.config.out_chan_file);
-        let cab_on = models::is_cab_effective_enabled(
-            &state_init.config.cab_mode_file,
-            &state_init.config.current_model,
-        );
-        let pb = pedalboard::get_pedalboard(&state_init.config.pedalboard_file);
-        pedalboard::apply_jack_routing_live(
-            &state_init.config.connections_xml,
-            &in_chan,
-            &out_chan,
-            cab_on,
-            &pb.slots,
-            &state_init.config.plugins_cache_file,
-        );
+    std::thread::spawn(move || {
+        recover_audio_stack(state_init, 0);
     });
 
     let cors = CorsLayer::new()
@@ -85,7 +74,15 @@ async fn main() {
         .route("/api/pedalboard/reorder", post(api_pedalboard_reorder))
         .route("/api/pedalboard/slot", post(api_pedalboard_slot))
         .route("/api/pedalboard/clear", post(api_pedalboard_clear))
-        .route("/api/service", post(api_set_service));
+        .route("/api/service", post(api_set_service))
+        .route("/api/models/upload", post(api_model_upload))
+        .route("/api/models/rename", post(api_model_rename))
+        .route("/api/models/delete", post(api_model_delete))
+        .route("/api/irs/upload", post(api_ir_upload))
+        .route("/api/irs/rename", post(api_ir_rename))
+        .route("/api/irs/delete", post(api_ir_delete))
+        .route("/api/poweroff", post(api_poweroff))
+        .layer(DefaultBodyLimit::max(256 * 1024 * 1024));
 
     let mut app = Router::new().merge(api_router);
 
@@ -223,6 +220,7 @@ async fn api_set_fx(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let _guard = state.control.lock().unwrap();
     let slot = payload.get("slot").and_then(|s| s.as_str()).unwrap_or("");
     if slot != "drive" && slot != "delay" && slot != "reverb" {
         return Err((
@@ -301,8 +299,10 @@ async fn api_set_metronome(
         m.hw_enabled = hw;
     }
 
-    state.metronome.update(&state.config.nam_dir, &m);
     let final_m = m.clone();
+    drop(m);
+    state.metronome.update(&state.config.nam_dir, &final_m);
+    state.save_metronome_state(&final_m);
     Json(serde_json::json!({
         "success": true,
         "metronome": final_m
@@ -315,9 +315,12 @@ async fn api_plugins(State(state): State<Arc<AppState>>) -> Json<serde_json::Val
 }
 
 async fn api_get_pedalboard(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    state
-        .pedalboard
-        .ensure_all_pedals_running(&state.config.pedalboard_file);
+    let _guard = state.control.lock().unwrap();
+    if state::is_process_running("jackd") {
+        state
+            .pedalboard
+            .ensure_all_pedals_running(&state.config.pedalboard_file);
+    }
     let pb = pedalboard::get_pedalboard(&state.config.pedalboard_file);
     Json(serde_json::to_value(pb).unwrap())
 }
@@ -360,6 +363,7 @@ async fn api_set_model(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let _guard = state.control.lock().unwrap();
     let mut target = payload
         .get("path")
         .and_then(|p| p.as_str())
@@ -380,7 +384,10 @@ async fn api_set_model(
     if let Some(p) = target {
         if p.exists() {
             models::set_model_symlink(&state.config.current_model, &p);
-            restart_service();
+            if state::is_rig_service_active() {
+                restart_service_if_active();
+                spawn_audio_recover(state.clone(), 1200);
+            }
             return Ok(Json(serde_json::json!({
                 "success": true,
                 "model": p.to_string_lossy()
@@ -398,6 +405,7 @@ async fn api_set_ir(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let _guard = state.control.lock().unwrap();
     let mut target = payload
         .get("path")
         .and_then(|p| p.as_str())
@@ -422,7 +430,10 @@ async fn api_set_ir(
                 &state.config.cab_conf,
                 &p,
             );
-            restart_service();
+            if state::is_rig_service_active() {
+                restart_service_if_active();
+                spawn_audio_recover(state.clone(), 1200);
+            }
             return Ok(Json(serde_json::json!({
                 "success": true,
                 "ir": p.to_string_lossy()
@@ -440,6 +451,7 @@ async fn api_set_cab(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let _guard = state.control.lock().unwrap();
     let mut mode = payload
         .get("mode")
         .and_then(|m| m.as_str())
@@ -452,7 +464,10 @@ async fn api_set_cab(
 
     if mode == "auto" || mode == "on" || mode == "off" {
         models::set_cab_mode(&state.config.cab_mode_file, &mode);
-        restart_service();
+        if state::is_rig_service_active() {
+            restart_service_if_active();
+            spawn_audio_recover(state.clone(), 1200);
+        }
         let eff = models::is_cab_effective_enabled(
             &state.config.cab_mode_file,
             &state.config.current_model,
@@ -474,6 +489,7 @@ async fn api_set_routing(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<serde_json::Value>,
 ) -> Json<serde_json::Value> {
+    let _guard = state.control.lock().unwrap();
     let mut changed_device = false;
 
     if let Some(dev) = payload.get("device").and_then(|d| d.as_str()) {
@@ -490,7 +506,13 @@ async fn api_set_routing(
     }
 
     if changed_device {
-        restart_jack();
+        if state::is_jack_service_active() {
+            let rig_active = state::is_rig_service_active();
+            restart_jack();
+            if rig_active {
+                spawn_audio_recover(state.clone(), 1500);
+            }
+        }
     } else {
         let in_chan = audio::get_input_channel(&state.config.in_chan_file);
         let out_chan = audio::get_output_channel(&state.config.out_chan_file);
@@ -521,6 +543,7 @@ async fn api_set_buffer(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let _guard = state.control.lock().unwrap();
     let buf_opt = payload
         .get("buffer_size")
         .and_then(|b| b.as_u64())
@@ -571,6 +594,7 @@ async fn api_set_gain(
         d.output_level = val;
         "output_level"
     };
+    state.save_dsp_state();
 
     let ok = fifo::send_fifo(fifo::FIFO_PATH, &format!("{} = {}", sym, val));
     Json(serde_json::json!({
@@ -594,6 +618,7 @@ async fn api_set_quality(
         let mut d = state.dsp.lock().unwrap();
         d.quality_scale = val;
     }
+    state.save_dsp_state();
 
     let ok = fifo::send_fifo(fifo::FIFO_PATH, &format!("quality_scale = {}", val));
     Json(serde_json::json!({
@@ -607,6 +632,7 @@ async fn api_pedalboard_add(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let _guard = state.control.lock().unwrap();
     let uri = payload
         .get("uri")
         .and_then(|u| u.as_str())
@@ -657,6 +683,7 @@ async fn api_pedalboard_remove(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<serde_json::Value>,
 ) -> Json<serde_json::Value> {
+    let _guard = state.control.lock().unwrap();
     let slot_id = payload
         .get("id")
         .and_then(|i| i.as_str())
@@ -689,6 +716,7 @@ async fn api_pedalboard_reorder(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<serde_json::Value>,
 ) -> Json<serde_json::Value> {
+    let _guard = state.control.lock().unwrap();
     let ids: Vec<String> = payload
         .get("ids")
         .and_then(|v| v.as_array())
@@ -726,6 +754,7 @@ async fn api_pedalboard_slot(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<serde_json::Value>,
 ) -> Json<serde_json::Value> {
+    let _guard = state.control.lock().unwrap();
     let slot_id = payload
         .get("id")
         .and_then(|i| i.as_str())
@@ -780,6 +809,7 @@ async fn api_pedalboard_slot(
 }
 
 async fn api_pedalboard_clear(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let _guard = state.control.lock().unwrap();
     state.pedalboard.stop_all_pedals();
     let empty_pb = pedalboard::Pedalboard { slots: Vec::new() };
     pedalboard::save_pedalboard(&state.config.pedalboard_file, &empty_pb);
@@ -806,7 +836,7 @@ async fn api_pedalboard_clear(State(state): State<Arc<AppState>>) -> Json<serde_
 }
 
 async fn api_set_service(
-    State(_state): State<Arc<AppState>>,
+    State(state): State<Arc<AppState>>,
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let action = payload
@@ -815,8 +845,23 @@ async fn api_set_service(
         .unwrap_or("restart")
         .to_lowercase();
 
-    if action == "restart" {
-        let ok = restart_service();
+    if action == "restart" || action == "start" {
+        let ok = start_or_restart_service();
+        if ok {
+            spawn_audio_recover(state.clone(), 1200);
+        }
+        return Ok(Json(serde_json::json!({
+            "success": ok,
+            "action": action
+        })));
+    }
+
+    if action == "stop" {
+        let out_level = state.dsp.lock().unwrap().output_level;
+        state.tuner.stop(&state.config, out_level);
+        state.metronome.stop();
+        state.pedalboard.stop_all_pedals();
+        let ok = stop_audio_stack();
         return Ok(Json(serde_json::json!({
             "success": ok,
             "action": action
@@ -827,4 +872,347 @@ async fn api_set_service(
         StatusCode::BAD_REQUEST,
         Json(serde_json::json!({ "detail": "Unsupported action" })),
     ))
+}
+
+async fn api_poweroff(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let out_level = state.dsp.lock().unwrap().output_level;
+    state.tuner.stop(&state.config, out_level);
+    state.metronome.stop();
+    state.pedalboard.stop_all_pedals();
+
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        if !state::poweroff_system() {
+            eprintln!("[jnam] Poweroff command failed");
+        }
+    });
+
+    Json(serde_json::json!({
+        "success": true,
+        "action": "poweroff"
+    }))
+}
+
+// =========================================================================
+// Model & IR library management
+// =========================================================================
+
+fn bad_request(detail: &str) -> (StatusCode, Json<serde_json::Value>) {
+    (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "detail": detail })))
+}
+
+/// Check that a file or folder name is one plain path segment.
+fn is_safe_segment(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.starts_with('.')
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+}
+
+type ApiError = (StatusCode, Json<serde_json::Value>);
+
+/// Resolve a path that must be a direct or nested file inside `base`.
+fn resolve_inside(base: &std::path::Path, path_str: &str) -> Option<std::path::PathBuf> {
+    let base_canon = std::fs::canonicalize(base).ok()?;
+    let target = std::path::PathBuf::from(path_str);
+    let target_canon = std::fs::canonicalize(&target).ok()?;
+    if target_canon.is_file() && target_canon.starts_with(&base_canon) {
+        Some(target_canon)
+    } else {
+        None
+    }
+}
+
+/// Build the upload target path and check the extension.
+fn upload_target(
+    base: &std::path::Path,
+    folder: &str,
+    name: &str,
+    ext: &str,
+) -> Result<std::path::PathBuf, ApiError> {
+    let folder = folder.trim();
+    if !folder.is_empty() && !is_safe_segment(folder) {
+        return Err(bad_request("Invalid folder name"));
+    }
+    let name = name.trim();
+    if !is_safe_segment(name) {
+        return Err(bad_request("Invalid file name"));
+    }
+    if !name.to_lowercase().ends_with(ext) {
+        return Err(bad_request("Wrong file type"));
+    }
+    let dir = if folder.is_empty() {
+        base.to_path_buf()
+    } else {
+        base.join(folder)
+    };
+    std::fs::create_dir_all(&dir)
+        .map_err(|_| bad_request("Cannot create folder"))?;
+    let target = dir.join(name);
+    if target.exists() {
+        return Err(bad_request("A file with this name already exists"));
+    }
+    Ok(target)
+}
+
+/// Rename a file in place. The new name must keep the same extension.
+fn rename_target(
+    path_str: &str,
+    new_name: &str,
+    ext: &str,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), ApiError> {
+    let old = std::path::PathBuf::from(path_str);
+    let parent = old
+        .parent()
+        .ok_or_else(|| bad_request("Invalid path"))?;
+    let mut new_name = new_name.trim().to_string();
+    if new_name.is_empty() {
+        return Err(bad_request("Name is empty"));
+    }
+    if !new_name.to_lowercase().ends_with(ext) {
+        new_name.push_str(ext);
+    }
+    if !is_safe_segment(&new_name) {
+        return Err(bad_request("Invalid file name"));
+    }
+    let new_path = parent.join(&new_name);
+    if new_path.exists() {
+        return Err(bad_request("A file with this name already exists"));
+    }
+    Ok((old, new_path))
+}
+
+/// Return true if `link` is a symlink that points to `target`.
+fn is_symlink_to(link: &std::path::Path, target: &std::path::Path) -> bool {
+    let Ok(raw) = std::fs::read_link(link) else {
+        return false;
+    };
+    let abs = if raw.is_absolute() {
+        raw
+    } else {
+        link.parent().unwrap_or_else(|| std::path::Path::new("/")).join(raw)
+    };
+    if abs == target {
+        return true;
+    }
+    std::fs::canonicalize(&abs).ok().as_deref() == Some(target)
+}
+
+fn remove_empty_parent(base: &std::path::Path, file: &std::path::Path) {
+    if let Some(parent) = file.parent() {
+        if parent != base && parent != std::fs::canonicalize(base).unwrap_or_default().as_path() {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+}
+
+async fn api_model_upload(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+    body: axum::body::Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _guard = state.control.lock().unwrap();
+    let name = params.get("name").map(|s| s.as_str()).unwrap_or("");
+    let folder = params.get("folder").map(|s| s.as_str()).unwrap_or("");
+    if body.is_empty() {
+        return Err(bad_request("File is empty"));
+    }
+    let target = upload_target(&state.config.models_dir, folder, name, ".nam")?;
+    if !fsutil::write_bytes_atomic(&target, &body) {
+        return Err(bad_request("Cannot write file"));
+    }
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "path": target.to_string_lossy()
+    })))
+}
+
+async fn api_model_rename(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _guard = state.control.lock().unwrap();
+    let path_str = payload.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let new_name = payload.get("new_name").and_then(|v| v.as_str()).unwrap_or("");
+    let old = resolve_inside(&state.config.models_dir, path_str)
+        .ok_or_else(|| bad_request("Model not found"))?;
+    let was_active = is_symlink_to(&state.config.current_model, &old);
+    let (_, new_path) = rename_target(&old.to_string_lossy(), new_name, ".nam")?;
+    std::fs::rename(&old, &new_path).map_err(|_| bad_request("Rename failed"))?;
+    if was_active {
+        models::set_model_symlink(&state.config.current_model, &new_path);
+    }
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "path": new_path.to_string_lossy()
+    })))
+}
+
+async fn api_model_delete(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _guard = state.control.lock().unwrap();
+    let path_str = payload.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let target = resolve_inside(&state.config.models_dir, path_str)
+        .ok_or_else(|| bad_request("Model not found"))?;
+    if models::get_current_model(&state.config.current_model).as_ref() == Some(&target)
+        || is_symlink_to(&state.config.current_model, &target)
+    {
+        return Err(bad_request(
+            "Cannot remove the active model. Select another model first.",
+        ));
+    }
+    std::fs::remove_file(&target).map_err(|_| bad_request("Remove failed"))?;
+    remove_empty_parent(&state.config.models_dir, &target);
+    Ok(Json(serde_json::json!({ "success": true })))
+}
+
+async fn api_ir_upload(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+    body: axum::body::Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _guard = state.control.lock().unwrap();
+    let name = params.get("name").map(|s| s.as_str()).unwrap_or("");
+    let folder = params.get("folder").map(|s| s.as_str()).unwrap_or("");
+    if body.is_empty() {
+        return Err(bad_request("File is empty"));
+    }
+    let target = upload_target(&state.config.irs_dir, folder, name, ".wav")?;
+    if !fsutil::write_bytes_atomic(&target, &body) {
+        return Err(bad_request("Cannot write file"));
+    }
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "path": target.to_string_lossy()
+    })))
+}
+
+async fn api_ir_rename(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _guard = state.control.lock().unwrap();
+    let path_str = payload.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let new_name = payload.get("new_name").and_then(|v| v.as_str()).unwrap_or("");
+    let old = resolve_inside(&state.config.irs_dir, path_str)
+        .ok_or_else(|| bad_request("IR not found"))?;
+    let was_active = is_symlink_to(&state.config.current_ir, &old);
+    let (_, new_path) = rename_target(&old.to_string_lossy(), new_name, ".wav")?;
+    std::fs::rename(&old, &new_path).map_err(|_| bad_request("Rename failed"))?;
+    if was_active {
+        models::set_ir_symlink_and_conf(
+            &state.config.current_ir,
+            &state.config.cab_conf,
+            &new_path,
+        );
+    }
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "path": new_path.to_string_lossy()
+    })))
+}
+
+async fn api_ir_delete(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _guard = state.control.lock().unwrap();
+    let path_str = payload.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let target = resolve_inside(&state.config.irs_dir, path_str)
+        .ok_or_else(|| bad_request("IR not found"))?;
+    let is_active = models::get_current_ir(&state.config.current_ir).as_ref() == Some(&target)
+        || is_symlink_to(&state.config.current_ir, &target);
+    if is_active {
+        let cab_on = models::is_cab_effective_enabled(
+            &state.config.cab_mode_file,
+            &state.config.current_model,
+        );
+        if cab_on {
+            return Err(bad_request(
+                "Cabinet is active. Bypass the cabinet or select another IR first.",
+            ));
+        }
+        // Cab is bypassed, so the active IR is not used. Clear the selection.
+        let _ = std::fs::remove_file(&state.config.current_ir);
+    }
+    std::fs::remove_file(&target).map_err(|_| bad_request("Remove failed"))?;
+    remove_empty_parent(&state.config.irs_dir, &target);
+    Ok(Json(serde_json::json!({ "success": true })))
+}
+
+/// Wait until JACK and the NAM plugin ports are available after a service restart.
+fn wait_for_nam(timeout_ms: u64) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    loop {
+        let jack_ok = std::process::Command::new("jack_wait")
+            .arg("-c")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if jack_ok {
+            if let Ok(out) = std::process::Command::new("jack_lsp").output() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if text.lines().any(|l| l.trim() == "nam:input") {
+                    return true;
+                }
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// Bring the audio graph back to the state saved on disk.
+fn recover_audio_stack(state: Arc<AppState>, delay_ms: u64) {
+    if delay_ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+    }
+    // The web UI can run alone. Do not wait or start pedals when the audio stack is stopped.
+    if !state::is_jack_service_active() && !state::is_process_running("jackd") {
+        return;
+    }
+    if !wait_for_nam(30000) {
+        return;
+    }
+
+    state
+        .pedalboard
+        .ensure_all_pedals_running(&state.config.pedalboard_file);
+    let in_chan = audio::get_input_channel(&state.config.in_chan_file);
+    let out_chan = audio::get_output_channel(&state.config.out_chan_file);
+    let cab_on = models::is_cab_effective_enabled(
+        &state.config.cab_mode_file,
+        &state.config.current_model,
+    );
+    let pb = pedalboard::get_pedalboard(&state.config.pedalboard_file);
+    pedalboard::apply_jack_routing_when_ready(
+        &state.config.connections_xml,
+        &in_chan,
+        &out_chan,
+        cab_on,
+        &pb.slots,
+        &state.config.plugins_cache_file,
+        8000,
+    );
+    state::apply_dsp_state(&state);
+
+    let metro = state.metronome_state.lock().unwrap().clone();
+    if metro.enabled && metro.hw_enabled {
+        state.metronome.update(&state.config.nam_dir, &metro);
+    }
+}
+
+fn spawn_audio_recover(state: Arc<AppState>, delay_ms: u64) {
+    std::thread::spawn(move || {
+        recover_audio_stack(state, delay_ms);
+    });
 }

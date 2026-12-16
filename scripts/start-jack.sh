@@ -3,16 +3,11 @@ set -e
 
 export JACK_NO_AUDIO_RESERVATION=1
 
-# 1. Lock CPU scaling governor to performance for real-time audio stability
-for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
-    echo performance > "$g" 2>/dev/null || true
-done
-
-# 2. CPU Core Pinning for Real-Time Isolation (Dedicated Audio Driver Core)
+# 1. CPU Core Pinning for Real-Time Isolation (Dedicated Audio Driver Core)
 NUM_CPUS=$(nproc --all 2>/dev/null || nproc || echo 1)
 JACK_AFFINITY=""
 if [ "$NUM_CPUS" -ge 4 ]; then
-    JACK_AFFINITY="taskset -c 2"
+    JACK_AFFINITY="taskset -c 1"
 fi
 
 NAM_DIR="${JNAM_DIR:-$HOME/nam}"
@@ -24,6 +19,24 @@ if [ -f "$BUF_FILE" ]; then
     CUSTOM_BUF=$(cat "$BUF_FILE" | tr -d '[:space:]')
     [ -n "$CUSTOM_BUF" ] && BUF_SIZE="$CUSTOM_BUF"
 fi
+
+# Wait up to 15 s for the USB audio card to appear after boot
+for _ in $(seq 1 75); do
+    DEV_TO_TEST=""
+    if [ -f "$DEV_FILE" ]; then
+        DEV_TO_TEST=$(cat "$DEV_FILE" | tr -d '[:space:]')
+    fi
+    if [ -n "$DEV_TO_TEST" ] && [ "$DEV_TO_TEST" != "auto" ]; then
+        case "$DEV_TO_TEST" in
+            hw:[0-9]*) [ -e "/proc/asound/card${DEV_TO_TEST#hw:}" ] && break ;;
+            *) break ;;
+        esac
+    fi
+    if grep -qE 'USB|Scarlett|Audio' /proc/asound/cards 2>/dev/null; then
+        break
+    fi
+    sleep 0.2
+done
 
 # 3. Check for user-configured audio device
 if [ -f "$DEV_FILE" ]; then

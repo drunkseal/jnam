@@ -1,6 +1,8 @@
 #!/bin/bash
 set -e
 
+export JACK_NO_START_SERVER=1
+
 NAM_DIR="${JNAM_DIR:-$HOME/nam}"
 FIFO="/tmp/nam_control.fifo"
 CAB_MODE_FILE="$NAM_DIR/cab_mode"
@@ -11,9 +13,9 @@ mkdir -p "$NAM_DIR/models" "$NAM_DIR/irs"
 
 # 1. Wait for JACK server
 echo "[jnam] Waiting for JACK server..."
-MAX_WAIT=30
+MAX_WAIT=60
 WAITED=0
-until jack_wait -c >/dev/null 2>&1; do
+until jack_lsp >/dev/null 2>&1; do
     sleep 0.5
     WAITED=$((WAITED + 1))
     if [ "$WAITED" -ge "$MAX_WAIT" ]; then
@@ -77,7 +79,7 @@ fi
 
 PIDS_TO_WATCH=()
 
-# 5. Generate connections.xml and config
+# 5. Generate cab config (routing is handled by the web controller)
 if [ "$CAB_ENABLED" -eq 1 ]; then
     echo "[jnam] Cab IR is ENABLED."
     cat << CONF > "$NAM_DIR/cab.conf"
@@ -87,39 +89,6 @@ if [ "$CAB_ENABLED" -eq 1 ]; then
 /impulse/read 1 1 1 0 0 0 1 "$NAM_DIR/current_ir.wav"
 CONF
 fi
-
-# Generate XML
-cat << XML > "$NAM_DIR/connections.xml"
-<?xml version="1.0" encoding="utf-8"?>
-<aj-snapshot>
-<jack>
-  <client name="system">
-$( [ "$IN_CHAN" = "both" ] || [ "$IN_CHAN" = "1" ] && echo '    <port name="capture_1"><connection port="nam:input" /></port>' )
-$( [ "$IN_CHAN" = "both" ] || [ "$IN_CHAN" = "2" ] && echo '    <port name="capture_2"><connection port="nam:input" /></port>' )
-  </client>
-$( if [ "$CAB_ENABLED" -eq 1 ]; then cat << NAM_CAB
-  <client name="nam">
-    <port name="output"><connection port="cab:in" /></port>
-  </client>
-  <client name="cab">
-    <port name="out">
-$( [ "$OUT_CHAN" = "stereo" ] || [ "$OUT_CHAN" = "1" ] && echo '      <connection port="system:playback_1" />' )
-$( [ "$OUT_CHAN" = "stereo" ] || [ "$OUT_CHAN" = "2" ] && echo '      <connection port="system:playback_2" />' )
-    </port>
-  </client>
-NAM_CAB
-else cat << NAM_DIR
-  <client name="nam">
-    <port name="output">
-$( [ "$OUT_CHAN" = "stereo" ] || [ "$OUT_CHAN" = "1" ] && echo '      <connection port="system:playback_1" />' )
-$( [ "$OUT_CHAN" = "stereo" ] || [ "$OUT_CHAN" = "2" ] && echo '      <connection port="system:playback_2" />' )
-    </port>
-  </client>
-NAM_DIR
-fi )
-</jack>
-</aj-snapshot>
-XML
 
 # Prepare FIFO for NAM live parameter control
 NAM_FIFO="/tmp/nam_control.fifo"
@@ -131,7 +100,7 @@ NAM_FKEEP=$!
 
 cleanup() {
     echo "[jnam] Stopping rig and pedalboard components..."
-    kill $JALV_PID $CAB_PID $SNAP_PID $NAM_FKEEP 2>/dev/null || true
+    kill $JALV_PID $CAB_PID $NAM_FKEEP 2>/dev/null || true
     rm -f "$NAM_FIFO"
     python3 -c "
 import sys, os
@@ -193,21 +162,8 @@ for i in $(seq 1 50); do
     sleep 0.1
 done
 
-# 9. Establish clean signal chain connections
-python3 -c "
-import sys, os
-sys.path.insert(0, '$NAM_DIR/web')
-try:
-    import server
-    server.apply_jack_routing_live()
-except Exception as e:
-    pass
-" 2>/dev/null || true
-
-# 10. Start connection keeper daemon (aj-snapshot)
-echo "[jnam] Starting connection manager (aj-snapshot)..."
-$CAB_AFFINITY aj-snapshot -d -j -q "$NAM_DIR/connections.xml" &
-SNAP_PID=$!
+# 9. Ask the web controller to apply the current pedalboard routing
+curl -s -m 5 -X POST -H "Content-Type: application/json" -d '{}' http://127.0.0.1:8080/api/routing >/dev/null 2>&1 || true
 
 echo "[jnam] JNAM Rig & Pedalboard running successfully on JACK2!"
 

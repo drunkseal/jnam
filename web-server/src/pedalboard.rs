@@ -94,11 +94,8 @@ pub fn get_pedalboard(path: &Path) -> Pedalboard {
 }
 
 pub fn save_pedalboard(path: &Path, pb: &Pedalboard) {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     if let Ok(json_str) = serde_json::to_string_pretty(pb) {
-        let _ = fs::write(path, json_str);
+        crate::fsutil::write_atomic(path, &json_str);
     }
 }
 
@@ -183,17 +180,35 @@ impl PedalboardManager {
         {
             Ok(mut child) => {
                 let target_port_prefix = format!("{}:", slot_id);
-                for _ in 0..20 {
+                let mut ready = false;
+                for _ in 0..160 {
                     if let Ok(Some(_)) = child.try_wait() {
                         break;
                     }
                     if let Ok(output) = Command::new("jack_lsp").output() {
                         let text = String::from_utf8_lossy(&output.stdout);
-                        if text.contains(&target_port_prefix) {
+                        if text.lines().any(|l| l.starts_with(&target_port_prefix)) {
+                            ready = true;
                             break;
                         }
                     }
                     thread::sleep(Duration::from_millis(50));
+                }
+
+                if !ready {
+                    eprintln!(
+                        "[pedalboard] Pedal {} did not register JACK ports in time",
+                        slot_id
+                    );
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if pipe_fd >= 0 {
+                        unsafe {
+                            libc::close(pipe_fd);
+                        }
+                    }
+                    let _ = fs::remove_file(&fifo_path);
+                    return false;
                 }
 
                 if let Some(params) = initial_params {
@@ -252,7 +267,7 @@ impl PedalboardManager {
             .status();
     }
 
-    pub fn send_pedal_param(&self, slot_id: &str, symbol: &str, value: f64, pb_file: &Path) -> bool {
+    pub fn send_pedal_param(&self, slot_id: &str, symbol: &str, value: f64, _pb_file: &Path) -> bool {
         let guard = self.active.lock().unwrap();
         if let Some(pedal) = guard.get(slot_id) {
             if pedal.pipe_fd >= 0 {
@@ -260,26 +275,7 @@ impl PedalboardManager {
                 let res = unsafe {
                     libc::write(pedal.pipe_fd, line.as_ptr() as *const libc::c_void, line.len())
                 };
-                if res >= 0 {
-                    return true;
-                }
-            }
-        }
-        drop(guard);
-
-        let pb = get_pedalboard(pb_file);
-        if let Some(target) = pb.slots.iter().find(|s| s.id == slot_id) {
-            if self.start_pedal_process(slot_id, &target.uri, Some(&target.params)) {
-                let guard = self.active.lock().unwrap();
-                if let Some(pedal) = guard.get(slot_id) {
-                    if pedal.pipe_fd >= 0 {
-                        let line = format!("{} = {:.6}\n", symbol, value);
-                        let res = unsafe {
-                            libc::write(pedal.pipe_fd, line.as_ptr() as *const libc::c_void, line.len())
-                        };
-                        return res >= 0;
-                    }
-                }
+                return res >= 0;
             }
         }
         false
@@ -348,7 +344,7 @@ impl PedalboardManager {
             "post".to_string()
         };
 
-        let new_slot = PedalSlot {
+        let mut new_slot = PedalSlot {
             id: slot_id.clone(),
             uri: uri.to_string(),
             name,
@@ -362,7 +358,13 @@ impl PedalboardManager {
         pb.slots.push(new_slot.clone());
         save_pedalboard(pb_file, &pb);
 
-        self.start_pedal_process(&slot_id, uri, Some(&params));
+        if !self.start_pedal_process(&slot_id, uri, Some(&params)) {
+            new_slot.enabled = false;
+            if let Some(last) = pb.slots.last_mut() {
+                last.enabled = false;
+            }
+            save_pedalboard(pb_file, &pb);
+        }
         new_slot
     }
 
@@ -411,31 +413,46 @@ impl PedalboardManager {
         pb_file: &Path,
     ) -> Option<PedalSlot> {
         let mut pb = get_pedalboard(pb_file);
-        let target = pb.slots.iter_mut().find(|s| s.id == slot_id)?;
+        let idx = pb.slots.iter().position(|s| s.id == slot_id)?;
 
-        if let Some(en) = enabled {
-            target.enabled = en;
-            if en {
-                self.start_pedal_process(slot_id, &target.uri, Some(&target.params));
-            } else {
-                self.stop_pedal_process(slot_id);
+        {
+            let target = &mut pb.slots[idx];
+            if let Some(pos) = position {
+                if pos == "pre" || pos == "post" {
+                    target.position = pos;
+                }
             }
-        }
-        if let Some(pos) = position {
-            if pos == "pre" || pos == "post" {
-                target.position = pos;
+            if let Some(ref p) = params {
+                for (k, v) in p {
+                    target.params.insert(k.clone(), *v);
+                }
             }
-        }
-        if let Some(p) = params {
-            for (k, v) in p {
-                target.params.insert(k.clone(), v);
-                self.send_pedal_param(slot_id, &k, v, pb_file);
+            if let Some(en) = enabled {
+                target.enabled = en;
             }
         }
 
-        let result = target.clone();
+        let target = pb.slots[idx].clone();
         save_pedalboard(pb_file, &pb);
-        Some(result)
+
+        if enabled == Some(true) {
+            if !self.start_pedal_process(slot_id, &target.uri, Some(&target.params)) {
+                if let Some(t) = pb.slots.get_mut(idx) {
+                    t.enabled = false;
+                }
+                save_pedalboard(pb_file, &pb);
+                return pb.slots.get(idx).cloned();
+            }
+        } else if enabled == Some(false) {
+            self.stop_pedal_process(slot_id);
+        } else if let Some(ref p) = params {
+            for k in p.keys() {
+                let val = target.params.get(k).copied().unwrap_or(0.0);
+                self.send_pedal_param(slot_id, k, val, pb_file);
+            }
+        }
+
+        Some(target)
     }
 }
 
@@ -600,10 +617,70 @@ pub fn generate_connections_xml(
     lines.push("</jack>".to_string());
     lines.push("</aj-snapshot>".to_string());
 
-    if let Some(parent) = xml_path.parent() {
-        let _ = fs::create_dir_all(parent);
+    crate::fsutil::write_atomic(xml_path, &(lines.join("\n") + "\n"));
+}
+
+struct JackState {
+    ports: HashSet<String>,
+    connections: HashSet<(String, String)>,
+}
+
+/// Read JACK ports and directed output->input connections.
+/// Uses `jack_lsp -c -p` so that only output ports are treated as sources.
+fn query_jack_state() -> JackState {
+    let mut state = JackState {
+        ports: HashSet::new(),
+        connections: HashSet::new(),
+    };
+    let output = match Command::new("jack_lsp").args(["-c", "-p"]).output() {
+        Ok(o) if o.status.success() => o,
+        _ => return state,
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = text.lines().collect();
+
+    // Pass 1: list ports and find which ports are outputs.
+    let mut outputs: HashSet<String> = HashSet::new();
+    let mut cur: Option<String> = None;
+    for line in &lines {
+        if line.starts_with('\t') || line.starts_with("properties:") {
+            if let Some(ref p) = cur {
+                let props = line.trim_start_matches('\t').trim();
+                if let Some(rest) = props.strip_prefix("properties:") {
+                    if rest.split(',').any(|t| t.trim() == "output") {
+                        outputs.insert(p.clone());
+                    }
+                }
+            }
+        } else if !line.starts_with(' ') {
+            let p = line.trim();
+            if !p.is_empty() {
+                cur = Some(p.to_string());
+                state.ports.insert(p.to_string());
+            }
+        }
     }
-    let _ = fs::write(xml_path, lines.join("\n") + "\n");
+
+    // Pass 2: collect outgoing connections from output ports only.
+    let mut cur: Option<String> = None;
+    for line in &lines {
+        if line.starts_with('\t') || line.starts_with("properties:") {
+            continue;
+        }
+        if !line.starts_with(' ') {
+            let p = line.trim();
+            cur = if p.is_empty() { None } else { Some(p.to_string()) };
+        } else if let Some(ref src) = cur {
+            if outputs.contains(src) {
+                let dst = line.trim();
+                if !dst.is_empty() && !src.contains("jnam-tuner") && !dst.contains("jnam-tuner") {
+                    state.connections.insert((src.clone(), dst.to_string()));
+                }
+            }
+        }
+    }
+
+    state
 }
 
 pub fn apply_jack_routing_live(
@@ -617,38 +694,37 @@ pub fn apply_jack_routing_live(
     let desired = build_connections_map(in_chan, out_chan, cab_enabled, slots, cache_file);
     generate_connections_xml(xml_path, in_chan, out_chan, cab_enabled, slots, cache_file);
 
-    let mut desired_set = HashSet::new();
-    for (s, d) in &desired {
-        desired_set.insert((s.clone(), d.clone()));
-    }
+    let desired_set: HashSet<(String, String)> = desired.iter().cloned().collect();
+    let jack = query_jack_state();
 
-    let mut current_conns = HashSet::new();
-    let mut available_ports = HashSet::new();
-
-    if let Ok(output) = Command::new("jack_lsp").arg("-c").output() {
-        let text = String::from_utf8_lossy(&output.stdout);
-        let mut curr_port: Option<String> = None;
-        for line in text.lines() {
-            if !line.starts_with("   ") {
-                let p = line.trim();
-                if !p.is_empty() {
-                    curr_port = Some(p.to_string());
-                    available_ports.insert(p.to_string());
-                }
-            } else if let Some(ref cp) = curr_port {
-                let dst = line.trim();
-                if !dst.is_empty() {
-                    available_ports.insert(dst.to_string());
-                    if !cp.contains("jnam-tuner") && !dst.contains("jnam-tuner") {
-                        current_conns.insert((cp.clone(), dst.to_string()));
-                    }
-                }
+    // Connect new paths first, so audio never goes silent while rerouting.
+    let mut all_required_connected = true;
+    for (src, dst) in &desired {
+        if jack.connections.contains(&(src.clone(), dst.clone())) {
+            continue;
+        }
+        let is_optional =
+            src.starts_with("jnam-metronome:") || dst.starts_with("jnam-metronome:");
+        if !jack.ports.contains(src) || !jack.ports.contains(dst) {
+            if !is_optional {
+                all_required_connected = false;
             }
+            continue;
+        }
+        let ok = Command::new("jack_connect")
+            .args([src, dst])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok && !is_optional {
+            all_required_connected = false;
         }
     }
 
-    // Disconnect obsolete
-    for (src, dst) in &current_conns {
+    // Remove old paths only after the new ones are in place.
+    for (src, dst) in &jack.connections {
         if !desired_set.contains(&(src.clone(), dst.clone())) {
             let _ = Command::new("jack_disconnect")
                 .args([src, dst])
@@ -658,21 +734,26 @@ pub fn apply_jack_routing_live(
         }
     }
 
-    // Connect missing
-    for (src, dst) in &desired {
-        if !current_conns.contains(&(src.clone(), dst.clone())) {
-            if !available_ports.is_empty()
-                && (!available_ports.contains(src) || !available_ports.contains(dst))
-            {
-                continue;
-            }
-            let _ = Command::new("jack_connect")
-                .args([src, dst])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
+    all_required_connected
+}
 
-    true
+/// Retry routing until all required ports are connected or the timeout expires.
+pub fn apply_jack_routing_when_ready(
+    xml_path: &Path,
+    in_chan: &str,
+    out_chan: &str,
+    cab_enabled: bool,
+    slots: &[PedalSlot],
+    cache_file: &Path,
+    timeout_ms: u64,
+) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        let ok =
+            apply_jack_routing_live(xml_path, in_chan, out_chan, cab_enabled, slots, cache_file);
+        if ok || std::time::Instant::now() >= deadline {
+            return ok;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
 }

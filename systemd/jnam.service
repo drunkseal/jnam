@@ -4,12 +4,14 @@ Requires=jnam-jack.service
 After=jnam-jack.service
 
 [Service]
+CPUAffinity=2 3
 Type=simple
 User=root
 Group=audio
 LimitRTPRIO=95
 LimitMEMLOCK=infinity
 Environment=JNAM_DIR=/var/lib/jnam
+Environment=JACK_NO_START_SERVER=1
 ExecStart=/opt/jnam/scripts/start-jnam.sh
 ExecStop=/opt/jnam/scripts/stop-jnam.sh
 Restart=on-failure

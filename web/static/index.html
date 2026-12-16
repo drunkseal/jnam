@@ -4,10 +4,8 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>JNAM &bull; Real-Time Neural Amp Rig</title>
-  <link rel="stylesheet" href="style.css">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css?v=2.3">
+  <link rel="stylesheet" href="fonts/fonts.css">
 </head>
 <body class="daw-workspace">
   <div class="rack-chassis">
@@ -65,10 +63,23 @@
           </div>
         </div>
 
-        <button class="btn-transport-tool" id="btn-restart" title="Restart Audio Rig">
+        <button class="btn-transport-tool" id="btn-restart" title="Start / Restart Audio (JACK + Rig)" aria-label="Start or restart audio">
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M23 4v6h-6"></path>
             <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+          </svg>
+        </button>
+
+        <button class="btn-transport-tool" id="btn-stop-audio" title="Stop Audio (JACK + Rig)" aria-label="Stop audio">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
+            <rect x="5" y="5" width="14" height="14" rx="2"></rect>
+          </svg>
+        </button>
+
+        <button class="btn-transport-tool btn-power" id="btn-poweroff" title="Power Off SBC" aria-label="Power off the SBC">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2v10"></path>
+            <path d="M18.36 6.64a9 9 0 1 1-12.73 0"></path>
           </svg>
         </button>
       </div>
@@ -223,6 +234,53 @@
         <!-- Dynamic Modular Pedalboard Slots Container -->
         <div class="card-body pedalboard-grid" id="pedalboard-slots-container">
           <!-- Dynamically populated pedal slots -->
+        </div>
+      </section>
+
+      <!-- Module: Model & IR Library Manager -->
+      <section class="rack-card module-library">
+        <div class="card-rack-ears"></div>
+        <div class="card-header">
+          <div class="card-title">
+            <span class="rack-indicator blue"></span>
+            <span>MODEL &amp; IR LIBRARY</span>
+          </div>
+          <span class="badge" id="library-count">0 FILES</span>
+        </div>
+        <div class="card-body library-body">
+          <div class="library-upload-row">
+            <div class="library-upload-group">
+              <span class="field-label">UPLOAD NAM MODEL (.NAM)</span>
+              <div class="library-upload-controls">
+                <input type="file" id="input-upload-model" accept=".nam" class="library-file-input">
+                <input type="text" id="input-model-folder" class="library-text-input" placeholder="Folder (optional)" autocomplete="off">
+                <button type="button" class="btn-library-upload" id="btn-upload-model">UPLOAD</button>
+              </div>
+            </div>
+            <div class="library-upload-group">
+              <span class="field-label">UPLOAD CABINET IR (.WAV)</span>
+              <div class="library-upload-controls">
+                <input type="file" id="input-upload-ir" accept=".wav" class="library-file-input">
+                <input type="text" id="input-ir-folder" class="library-text-input" placeholder="Folder (optional)" autocomplete="off">
+                <button type="button" class="btn-library-upload" id="btn-upload-ir">UPLOAD</button>
+              </div>
+            </div>
+          </div>
+          <div class="library-message hidden" id="library-message"></div>
+          <div class="library-columns">
+            <div class="library-column">
+              <div class="library-column-title">NAM MODELS</div>
+              <div class="library-list" id="library-models-list">
+                <div class="library-empty">Loading...</div>
+              </div>
+            </div>
+            <div class="library-column">
+              <div class="library-column-title">CABINET IRs</div>
+              <div class="library-list" id="library-irs-list">
+                <div class="library-empty">Loading...</div>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -381,8 +439,8 @@
             <span class="rack-indicator amber"></span> CONSOLE GAIN & DSP QUALITY
           </div>
           <div class="quality-toggle-group">
-            <button class="quality-btn active" data-quality="1.0" id="btn-quality-full">A2 FULL (1.0)</button>
-            <button class="quality-btn" data-quality="0.0" id="btn-quality-lite">LITE (0.0)</button>
+            <button class="quality-btn active" data-quality="1.0" id="btn-quality-full">FULL</button>
+            <button class="quality-btn" data-quality="0.0" id="btn-quality-lite">LITE</button>
           </div>
         </div>
         <div class="card-body console-gain-body">
@@ -757,6 +815,13 @@
     </div>
   </div>
 
-  <script src="app.js?v=2.1"></script>
+  <div class="poweroff-overlay" id="poweroff-overlay" hidden>
+    <div class="poweroff-box">
+      <div class="poweroff-title">POWERING OFF...</div>
+      <div class="poweroff-sub">Wait for the Pi LED to stop before you remove power.</div>
+    </div>
+  </div>
+
+  <script src="app.js?v=2.4"></script>
 </body>
 </html>

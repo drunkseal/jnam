@@ -106,10 +106,10 @@ pub fn get_cab_mode(cab_mode_file: &Path) -> String {
 }
 
 pub fn set_cab_mode(cab_mode_file: &Path, mode: &str) {
-    if let Some(parent) = cab_mode_file.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::write(cab_mode_file, format!("{}\n", mode.trim().to_lowercase()));
+    crate::fsutil::write_atomic(
+        cab_mode_file,
+        &format!("{}\n", mode.trim().to_lowercase()),
+    );
 }
 
 pub fn is_cab_effective_enabled(cab_mode_file: &Path, current_model: &Path) -> bool {
@@ -136,26 +136,14 @@ pub fn set_model_symlink(current_model: &Path, target: &Path) -> bool {
     if !target.exists() {
         return false;
     }
-    if current_model.is_symlink() || current_model.exists() {
-        let _ = fs::remove_file(current_model);
-    }
-    if let Some(parent) = current_model.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    std::os::unix::fs::symlink(target, current_model).is_ok()
+    crate::fsutil::replace_symlink(target, current_model)
 }
 
 pub fn set_ir_symlink_and_conf(current_ir: &Path, cab_conf: &Path, target: &Path) -> bool {
     if !target.exists() {
         return false;
     }
-    if current_ir.is_symlink() || current_ir.exists() {
-        let _ = fs::remove_file(current_ir);
-    }
-    if let Some(parent) = current_ir.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if std::os::unix::fs::symlink(target, current_ir).is_err() {
+    if !crate::fsutil::replace_symlink(target, current_ir) {
         return false;
     }
     let cur_str = current_ir.to_string_lossy();
@@ -163,6 +151,6 @@ pub fn set_ir_symlink_and_conf(current_ir: &Path, cab_conf: &Path, target: &Path
         "/convolver/new 1 1 128 2048 1.0\n/input/name 1 in\n/output/name 1 out\n/impulse/read 1 1 1 0 0 0 1 \"{}\"\n",
         cur_str
     );
-    let _ = fs::write(cab_conf, conf_content);
+    crate::fsutil::write_atomic(cab_conf, &conf_content);
     true
 }

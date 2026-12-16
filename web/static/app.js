@@ -22,7 +22,14 @@ const API = {
   pedalboardReorder: '/api/pedalboard/reorder',
   pedalboardSlot: '/api/pedalboard/slot',
   pedalboardClear: '/api/pedalboard/clear',
-  service: '/api/service'
+  service: '/api/service',
+  poweroff: '/api/poweroff',
+  modelUpload: '/api/models/upload',
+  modelRename: '/api/models/rename',
+  modelDelete: '/api/models/delete',
+  irUpload: '/api/irs/upload',
+  irRename: '/api/irs/rename',
+  irDelete: '/api/irs/delete'
 };
 
 let currentStatus = null;
@@ -37,6 +44,8 @@ const txtRig = document.getElementById('txt-rig');
 const ledRig = document.getElementById('led-rig');
 const txtCpu = document.getElementById('txt-cpu');
 const btnRestart = document.getElementById('btn-restart');
+const btnStopAudio = document.getElementById('btn-stop-audio');
+const btnPoweroff = document.getElementById('btn-poweroff');
 
 const patchbayStrip = document.getElementById('patchbay-strip');
 
@@ -83,6 +92,9 @@ let isUserDraggingPedalKnob = false;
 let activePedalCategoryFilter = 'all';
 let pedalSearchQuery = '';
 let pedalDebounceTimers = {};
+let pendingPedalParams = {};
+let pendingPedalSaves = 0;
+let pedalboardSignature = '';
 
 const stompDriveCard = document.getElementById('stomp-drive-card');
 const ledFxDrive = document.getElementById('led-fx-drive');
@@ -353,9 +365,12 @@ function renderStatus(data) {
   }
 
   // Render Modular Pedalboard & Signal Routing Matrix
-  if (data.pedalboard && !isUserDraggingPedalKnob) {
-    pedalboardState = data.pedalboard;
-    renderPedalboard(data.pedalboard);
+  // Do not rebuild the pedalboard DOM unless the server state really changed,
+  // and never while the user is dragging a knob or a save is pending.
+  if (data.pedalboard && !isUserDraggingPedalKnob && pendingPedalSaves === 0) {
+    if (pedalboardSignatureOf(data.pedalboard) !== pedalboardSignature) {
+      renderPedalboard(data.pedalboard);
+    }
   } else {
     renderSignalRoutingMatrix();
   }
@@ -375,13 +390,177 @@ function formatGain(val) {
   return `${sign}${num.toFixed(1)} dB`;
 }
 
+// Model & IR Library
+let libraryModels = [];
+let libraryIrs = [];
+
+function showLibraryMessage(text, isError) {
+  const box = document.getElementById('library-message');
+  if (!box) return;
+  box.textContent = text;
+  box.classList.remove('hidden', 'error', 'success');
+  box.classList.add(isError ? 'error' : 'success');
+}
+
+function renderLibrary() {
+  const modelsList = document.getElementById('library-models-list');
+  const irsList = document.getElementById('library-irs-list');
+  const count = document.getElementById('library-count');
+  if (!modelsList || !irsList) return;
+
+  if (count) count.textContent = `${libraryModels.length + libraryIrs.length} FILES`;
+
+  const renderColumn = (list, items, kind, ext) => {
+    list.innerHTML = '';
+    if (items.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'library-empty';
+      empty.textContent = `No ${ext} files on the device.`;
+      list.appendChild(empty);
+      return;
+    }
+    items.forEach(item => {
+      const row = document.createElement('div');
+      row.className = 'library-row' + (item.is_active ? ' active' : '');
+
+      const info = document.createElement('div');
+      info.className = 'library-row-info';
+      const nameRow = document.createElement('div');
+      nameRow.className = 'library-row-name-row';
+      const name = document.createElement('span');
+      name.className = 'library-row-name';
+      name.textContent = item.filename;
+      name.title = item.path;
+      nameRow.appendChild(name);
+      if (item.is_active) {
+        const activeBadge = document.createElement('span');
+        activeBadge.className = 'library-active-badge';
+        activeBadge.textContent = 'ACTIVE';
+        nameRow.appendChild(activeBadge);
+      }
+      const folder = document.createElement('span');
+      folder.className = 'library-row-folder';
+      folder.textContent = item.folder || 'root';
+      info.appendChild(nameRow);
+      info.appendChild(folder);
+
+      const actions = document.createElement('div');
+      actions.className = 'library-row-actions';
+      const renameBtn = document.createElement('button');
+      renameBtn.type = 'button';
+      renameBtn.className = 'btn-library-action';
+      renameBtn.textContent = 'RENAME';
+      renameBtn.dataset.kind = kind;
+      renameBtn.dataset.action = 'rename';
+      renameBtn.dataset.path = item.path;
+      renameBtn.dataset.filename = item.filename;
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn-library-action btn-library-delete';
+      delBtn.textContent = 'REMOVE';
+      delBtn.dataset.kind = kind;
+      delBtn.dataset.action = 'delete';
+      delBtn.dataset.path = item.path;
+      delBtn.dataset.filename = item.filename;
+      delBtn.disabled = kind === 'model' && !!item.is_active;
+      if (delBtn.disabled) delBtn.title = 'Active model cannot be removed';
+      actions.appendChild(renameBtn);
+      actions.appendChild(delBtn);
+
+      row.appendChild(info);
+      row.appendChild(actions);
+      list.appendChild(row);
+    });
+  };
+
+  renderColumn(modelsList, libraryModels, 'model', '.nam');
+  renderColumn(irsList, libraryIrs, 'ir', '.wav');
+}
+
+async function uploadLibraryFile(kind) {
+  const isModel = kind === 'model';
+  const input = document.getElementById(isModel ? 'input-upload-model' : 'input-upload-ir');
+  const folderInput = document.getElementById(isModel ? 'input-model-folder' : 'input-ir-folder');
+  const ext = isModel ? '.nam' : '.wav';
+  if (!input || !input.files || input.files.length === 0) {
+    showLibraryMessage(`Choose a ${ext} file first.`, true);
+    return;
+  }
+  const file = input.files[0];
+  if (!file.name.toLowerCase().endsWith(ext)) {
+    showLibraryMessage(`File must be a ${ext} file.`, true);
+    return;
+  }
+  const folder = folderInput ? folderInput.value.trim() : '';
+  const url = `${isModel ? API.modelUpload : API.irUpload}?name=${encodeURIComponent(file.name)}&folder=${encodeURIComponent(folder)}`;
+  showLibraryMessage('Uploading...', false);
+  try {
+    const res = await fetch(url, { method: 'POST', body: file });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || 'Upload failed');
+    input.value = '';
+    if (folderInput) folderInput.value = '';
+    showLibraryMessage(`Uploaded ${file.name}.`, false);
+    if (isModel) await loadModels(); else await loadIrs();
+  } catch (err) {
+    showLibraryMessage(err.message || 'Upload failed', true);
+  }
+}
+
+async function handleLibraryAction(e) {
+  const btn = e.target.closest('.btn-library-action');
+  if (!btn) return;
+  const kind = btn.dataset.kind;
+  const action = btn.dataset.action;
+  const path = btn.dataset.path;
+  const filename = btn.dataset.filename || '';
+  const isModel = kind === 'model';
+  const ext = isModel ? '.nam' : '.wav';
+
+  if (action === 'rename') {
+    const input = window.prompt('New file name:', filename);
+    if (input === null) return;
+    const newName = input.trim();
+    if (!newName || newName === filename) return;
+    try {
+      const res = await fetch(isModel ? API.modelRename : API.irRename, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path, new_name: newName })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Rename failed');
+      showLibraryMessage(`Renamed to ${newName}.`, false);
+      if (isModel) await loadModels(); else await loadIrs();
+    } catch (err) {
+      showLibraryMessage(err.message || 'Rename failed', true);
+    }
+  } else if (action === 'delete') {
+    if (!window.confirm(`Remove ${filename} from the device?`)) return;
+    try {
+      const res = await fetch(isModel ? API.modelDelete : API.irDelete, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Remove failed');
+      showLibraryMessage(`Removed ${filename}.`, false);
+      if (isModel) await loadModels(); else await loadIrs();
+    } catch (err) {
+      showLibraryMessage(err.message || 'Remove failed', true);
+    }
+  }
+}
+
 // Fetch Models
 async function loadModels() {
   try {
     const res = await fetch(API.models);
     const data = await res.json();
+    libraryModels = data.models || [];
     selectModel.innerHTML = '';
-    data.models.forEach(m => {
+    libraryModels.forEach(m => {
       const opt = document.createElement('option');
       opt.value = m.path;
       const tag = m.is_full_rig ? '[Full Rig]' : '[DI]';
@@ -389,6 +568,7 @@ async function loadModels() {
       if (m.is_active) opt.selected = true;
       selectModel.appendChild(opt);
     });
+    renderLibrary();
   } catch (err) {
     console.error('Failed loading models', err);
   }
@@ -399,18 +579,29 @@ async function loadIrs() {
   try {
     const res = await fetch(API.irs);
     const data = await res.json();
+    libraryIrs = data.irs || [];
     selectIr.innerHTML = '';
-    data.irs.forEach(ir => {
+    libraryIrs.forEach(ir => {
       const opt = document.createElement('option');
       opt.value = ir.path;
       opt.textContent = `${ir.folder} / ${ir.filename}`;
       if (ir.is_active) opt.selected = true;
       selectIr.appendChild(opt);
     });
+    renderLibrary();
   } catch (err) {
     console.error('Failed loading IRs', err);
   }
 }
+
+const btnUploadModel = document.getElementById('btn-upload-model');
+const btnUploadIr = document.getElementById('btn-upload-ir');
+if (btnUploadModel) btnUploadModel.addEventListener('click', () => uploadLibraryFile('model'));
+if (btnUploadIr) btnUploadIr.addEventListener('click', () => uploadLibraryFile('ir'));
+const libraryModelsList = document.getElementById('library-models-list');
+const libraryIrsList = document.getElementById('library-irs-list');
+if (libraryModelsList) libraryModelsList.addEventListener('click', handleLibraryAction);
+if (libraryIrsList) libraryIrsList.addEventListener('click', handleLibraryAction);
 
 // Fetch Audio Devices
 async function loadDevices() {
@@ -2004,11 +2195,21 @@ function renderSignalRoutingMatrix() {
   });
 }
 
+function pedalboardSignatureOf(pb) {
+  if (!pb || !pb.slots) return '';
+  return JSON.stringify(pb.slots.map(s => {
+    const params = {};
+    Object.keys(s.params || {}).sort().forEach(k => { params[k] = s.params[k]; });
+    return { id: s.id, uri: s.uri, position: s.position, enabled: s.enabled, params };
+  }));
+}
+
 function renderPedalboard(pb) {
   if (!pb || !pb.slots) return;
   if (isUserDraggingPedalKnob) return;
 
   pedalboardState = pb;
+  pedalboardSignature = pedalboardSignatureOf(pb);
 
   const activeCount = pb.slots.filter(s => s.enabled).length;
   const preCount = pb.slots.filter(s => s.enabled && s.position === 'pre').length;
@@ -2278,15 +2479,26 @@ function updatePedalParam(slotId, symbol, value) {
     slot.params = slot.params || {};
     slot.params[symbol] = value;
   }
+  pedalboardSignature = pedalboardSignatureOf(pedalboardState);
+
+  if (!pendingPedalParams[slotId]) pendingPedalParams[slotId] = {};
+  pendingPedalParams[slotId][symbol] = value;
 
   clearTimeout(pedalDebounceTimers[slotId]);
-  pedalDebounceTimers[slotId] = setTimeout(() => {
-    fetch(API.pedalboardSlot, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: slotId, params: { [symbol]: value } })
-    }).catch(err => console.error(err));
-  }, 40);
+  pedalDebounceTimers[slotId] = setTimeout(() => flushPedalParams(slotId), 60);
+}
+
+function flushPedalParams(slotId) {
+  const params = pendingPedalParams[slotId];
+  if (!params || Object.keys(params).length === 0) return;
+  pendingPedalParams[slotId] = {};
+  pendingPedalSaves++;
+  fetch(API.pedalboardSlot, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: slotId, params })
+  }).catch(err => console.error(err))
+    .finally(() => { pendingPedalSaves = Math.max(0, pendingPedalSaves - 1); });
 }
 
 function openPedalModal() {
@@ -2685,6 +2897,42 @@ btnRestart.addEventListener('click', async () => {
   }, 1500);
 });
 
+if (btnStopAudio) {
+  btnStopAudio.addEventListener('click', async () => {
+    btnStopAudio.disabled = true;
+    try {
+      await fetch(API.service, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'stop' })
+      });
+    } catch (err) {
+      console.error(err);
+    }
+    setTimeout(() => {
+      btnStopAudio.disabled = false;
+      updateStatus();
+    }, 800);
+  });
+}
+
+if (btnPoweroff) {
+  btnPoweroff.addEventListener('click', async () => {
+    if (!window.confirm('Power off the SBC now? The web UI will disconnect.')) return;
+    btnPoweroff.disabled = true;
+    try {
+      const res = await fetch(API.poweroff, { method: 'POST' });
+      if (!res.ok) throw new Error('Poweroff request failed');
+      const overlay = document.getElementById('poweroff-overlay');
+      if (overlay) overlay.hidden = false;
+    } catch (err) {
+      console.error(err);
+      btnPoweroff.disabled = false;
+      window.alert('Poweroff failed. Check the Pi logs.');
+    }
+  });
+}
+
 // Init
 loadModels();
 loadIrs();
@@ -2702,5 +2950,24 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
     updateStatus();
     syncAllKnobsVisuals();
+  } else {
+    Object.keys(pendingPedalParams).forEach(sid => {
+      clearTimeout(pedalDebounceTimers[sid]);
+      flushPedalParams(sid);
+    });
   }
+});
+
+window.addEventListener('pagehide', () => {
+  Object.keys(pendingPedalParams).forEach(sid => {
+    const params = pendingPedalParams[sid];
+    if (params && Object.keys(params).length > 0) {
+      clearTimeout(pedalDebounceTimers[sid]);
+      pendingPedalParams[sid] = {};
+      navigator.sendBeacon(
+        API.pedalboardSlot,
+        new Blob([JSON.stringify({ id: sid, params })], { type: 'application/json' })
+      );
+    }
+  });
 });

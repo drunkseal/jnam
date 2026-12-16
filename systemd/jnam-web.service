@@ -3,10 +3,14 @@ Description=JNAM Web Controller Server
 After=network.target
 
 [Service]
+CPUAffinity=0
+LimitRTPRIO=95
+LimitMEMLOCK=infinity
 Type=simple
 User=root
 Group=audio
 Environment=JNAM_DIR=/var/lib/jnam
+Environment=JACK_NO_START_SERVER=1
 ExecStart=/usr/bin/python3 /opt/jnam/web/server.py 8080
 Restart=always
 RestartSec=3

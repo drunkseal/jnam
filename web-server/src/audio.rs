@@ -35,10 +35,7 @@ pub fn get_audio_device(path: &Path) -> String {
 }
 
 pub fn set_audio_device(path: &Path, dev: &str) {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::write(path, format!("{}\n", dev.trim()));
+    crate::fsutil::write_atomic(path, &format!("{}\n", dev.trim()));
 }
 
 pub fn get_input_channel(path: &Path) -> String {
@@ -56,10 +53,7 @@ pub fn get_input_channel(path: &Path) -> String {
 pub fn set_input_channel(path: &Path, chan: &str) {
     let val = chan.trim().to_lowercase();
     if val == "both" || val == "1" || val == "2" {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(path, format!("{}\n", val));
+        crate::fsutil::write_atomic(path, &format!("{}\n", val));
     }
 }
 
@@ -78,10 +72,7 @@ pub fn get_output_channel(path: &Path) -> String {
 pub fn set_output_channel(path: &Path, chan: &str) {
     let val = chan.trim().to_lowercase();
     if val == "stereo" || val == "1" || val == "2" {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(path, format!("{}\n", val));
+        crate::fsutil::write_atomic(path, &format!("{}\n", val));
     }
 }
 
@@ -194,10 +185,7 @@ pub fn get_hardware_audio_params(buffer_file: &Path) -> AudioParams {
 }
 
 pub fn set_buffer_size(buffer_file: &Path, size: u32) -> bool {
-    if let Some(parent) = buffer_file.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::write(buffer_file, format!("{}\n", size));
+    crate::fsutil::write_atomic(buffer_file, &format!("{}\n", size));
     let status = Command::new("jack_bufsize")
         .arg(size.to_string())
         .status();

@@ -502,11 +502,8 @@ pub fn get_plugins_catalog(cache_path: &Path) -> PluginsCatalogResponse {
 
     let catalog = scan_all_installed_plugins();
     if !catalog.is_empty() {
-        if let Some(parent) = cache_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         if let Ok(json_str) = serde_json::to_string_pretty(&catalog) {
-            let _ = fs::write(cache_path, json_str);
+            crate::fsutil::write_atomic(cache_path, &json_str);
         }
     }
 

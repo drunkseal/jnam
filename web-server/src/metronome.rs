@@ -60,7 +60,29 @@ impl MetronomeManager {
 
         let bin = candidates.iter().find(|p| p.exists());
         if let Some(bin_path) = bin {
-            match Command::new(bin_path)
+            let rt_allowed = unsafe {
+                let mut lim = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                libc::getrlimit(libc::RLIMIT_RTPRIO, &mut lim) == 0 && lim.rlim_cur > 0
+            };
+            let use_wrap = rt_allowed
+                && Path::new("/usr/bin/taskset").exists()
+                && Path::new("/usr/bin/chrt").exists();
+            let mut cmd = if use_wrap {
+                let mut c = Command::new("/usr/bin/taskset");
+                c.arg("-c")
+                    .arg("0")
+                    .arg("/usr/bin/chrt")
+                    .arg("-f")
+                    .arg("70")
+                    .arg(bin_path);
+                c
+            } else {
+                Command::new(bin_path)
+            };
+            match cmd
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()

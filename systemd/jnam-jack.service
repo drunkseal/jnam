@@ -3,6 +3,7 @@ Description=JACK2 Real-Time Audio Server for JNAM
 After=sound.target
 
 [Service]
+CPUAffinity=1
 Type=simple
 User=root
 Group=audio
