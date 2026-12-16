@@ -18,15 +18,69 @@ JNAM turns any Linux SBC (Orange Pi, Raspberry Pi, Radxa) or PC into a dedicated
 - **Universal Multi-Distro Installer**: Supports `apt` (Debian/Ubuntu/Armbian), `dnf` (Fedora), and `pacman` (Arch/Manjaro).
 - **Lightweight Headless Architecture**: No bulky GUI host overhead; runs headless using `jalv` and `jconvolver`.
 
+## Requirements
+
+### Building
+
+- Linux with a C compiler and make (`gcc`, `make`)
+- JACK2 development headers/libraries:
+  - Debian/Ubuntu/Armbian: `sudo apt install libjack-jackd2-dev`
+  - Fedora: `sudo dnf install jack-audio-connection-kit-devel`
+  - Arch: `sudo pacman -S jack2`
+- Rust toolchain with Cargo, supporting Rust edition 2024 (Rust 1.85 or newer)
+- Network access to crates.io for the first Rust build
+- For ARM64 cross-compilation: `rustup target add aarch64-unknown-linux-gnu` plus an aarch64 linker/sysroot (see [`web-server/README.md`](web-server/README.md))
+
+### Running
+
+- Linux with ALSA and JACK2, including the JACK tools `jack_lsp`, `jack_connect`, `jack_disconnect`, `jack_wait`, and `jack_bufsize`
+- LV2 tools and hosts: `jalv`, `jconvolver`, `lv2ls`, `lv2info`
+- Neural Amp Modeler LV2 plugin installed in `/usr/lib/lv2/neural_amp_modeler.lv2` or `~/.lv2/neural_amp_modeler.lv2`
+- `python3` for the `jnam` CLI
+- `curl`, `sudo`, `systemd`, `pkill` (`procps`), and `taskset` (`util-linux`)
+- Optional: `chrt` (`util-linux`) for real-time metronome scheduling, `alsa-utils`, `aj-snapshot`, `sox`
+- A USB audio interface supported by ALSA/JACK (e.g. Focusrite Scarlett); a PREEMPT_RT or low-latency kernel is recommended for best results
+
+## Building
+
+Build the C JACK utilities (`jnam-tuner`, `jnam-tone`, `jnam-metronome`):
+
+```bash
+make
+```
+
+Build the Rust web controller:
+
+```bash
+make web-server
+```
+
+For ARM64 cross-compilation:
+
+```bash
+make web-server-arm64
+```
+
+`install.sh` will use `bin/jnam-web`, an existing `web-server/target/release/web-server`, or build one with Cargo if available.
+
 ## Quick Start
 
 ```bash
 git clone git@github.com:drunkseal/jnam.git
 cd jnam
+make
+make web-server
 sudo ./install.sh
 ```
 
 Once installed, open `http://<ip-of-device>:8080` in your web browser.
+
+Manual service control:
+
+```bash
+sudo systemctl start jnam-jack.service jnam.service jnam-web.service
+jnam status
+```
 
 ## CLI Usage
 
