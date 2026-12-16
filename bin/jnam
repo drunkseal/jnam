@@ -731,15 +731,18 @@ def cmd_test(args):
 
 def cmd_web(args):
     port = args.port or 8080
-    host = args.host or "0.0.0.0"
     script_dir = os.path.dirname(os.path.realpath(__file__))
-    web_server = os.path.join(os.path.dirname(script_dir), "web", "server.py")
-    if not os.path.exists(web_server):
-        web_server = "/opt/jnam/web/server.py"
-    if os.path.exists(web_server):
-        subprocess.call([sys.executable, web_server, str(port)])
+    candidates = [
+        os.path.join(script_dir, "jnam-web"),
+        "/usr/local/bin/jnam-web",
+        "/opt/jnam/bin/jnam-web",
+        os.path.join(os.path.dirname(script_dir), "web-server", "target", "release", "web-server"),
+    ]
+    web_server = next((p for p in candidates if os.path.exists(p) and os.access(p, os.X_OK)), None)
+    if web_server:
+        subprocess.call([web_server, str(port)])
     else:
-        print(f"{RED}Web server script not found: {web_server}{RESET}")
+        print(f"{RED}Web server binary not found. Build it with 'make web-server' or run install.sh.{RESET}")
 
 def cmd_service(action):
     svc = get_service_name()

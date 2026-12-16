@@ -10,8 +10,9 @@ Type=simple
 User=root
 Group=audio
 Environment=JNAM_DIR=/var/lib/jnam
+Environment=JNAM_STATIC_DIR=/opt/jnam/web/static
 Environment=JACK_NO_START_SERVER=1
-ExecStart=/usr/bin/python3 /opt/jnam/web/server.py 8080
+ExecStart=/opt/jnam/bin/jnam-web 8080
 Restart=always
 RestartSec=3
 

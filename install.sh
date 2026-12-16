@@ -129,15 +129,34 @@ if [ -f "${INSTALL_DIR}/src/metronome.c" ]; then
     }
 fi
 
+# Deploy the Rust web controller binary
+WEB_SERVER_BIN=""
+if [ -x "${SCRIPT_DIR}/bin/jnam-web" ]; then
+    WEB_SERVER_BIN="${SCRIPT_DIR}/bin/jnam-web"
+elif [ -x "${SCRIPT_DIR}/web-server/target/release/web-server" ]; then
+    WEB_SERVER_BIN="${SCRIPT_DIR}/web-server/target/release/web-server"
+elif command -v cargo >/dev/null 2>&1 && [ -f "${SCRIPT_DIR}/web-server/Cargo.toml" ]; then
+    echo -e "Building Rust web controller..."
+    cargo build --release --manifest-path "${SCRIPT_DIR}/web-server/Cargo.toml"
+    WEB_SERVER_BIN="${SCRIPT_DIR}/web-server/target/release/web-server"
+fi
+
+if [ -n "${WEB_SERVER_BIN}" ] && [ -x "${WEB_SERVER_BIN}" ]; then
+    install -m 755 "${WEB_SERVER_BIN}" "${INSTALL_DIR}/bin/jnam-web"
+else
+    echo -e "${RED}Error: jnam-web binary not found. Build it with 'make web-server' and re-run the installer.${RESET}" >&2
+    exit 1
+fi
+
 chmod +x "${INSTALL_DIR}/bin/jnam"
 [ -f "${INSTALL_DIR}/bin/jnam-tuner" ] && chmod +x "${INSTALL_DIR}/bin/jnam-tuner"
 [ -f "${INSTALL_DIR}/bin/jnam-tone" ] && chmod +x "${INSTALL_DIR}/bin/jnam-tone"
 [ -f "${INSTALL_DIR}/bin/jnam-metronome" ] && chmod +x "${INSTALL_DIR}/bin/jnam-metronome"
 chmod +x "${INSTALL_DIR}/scripts/"*.sh
-chmod +x "${INSTALL_DIR}/web/server.py"
 
 # Symlink global CLI binary
 ln -sf "${INSTALL_DIR}/bin/jnam" /usr/local/bin/jnam
+ln -sf "${INSTALL_DIR}/bin/jnam-web" /usr/local/bin/jnam-web
 if [ -f "${INSTALL_DIR}/bin/jnam-tuner" ]; then
     ln -sf "${INSTALL_DIR}/bin/jnam-tuner" /usr/local/bin/jnam-tuner
 fi

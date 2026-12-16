@@ -42,6 +42,8 @@ impl Config {
             PathBuf::from("static")
         } else if PathBuf::from("../web/static").exists() {
             PathBuf::from("../web/static")
+        } else if PathBuf::from("/opt/jnam/web/static").exists() {
+            PathBuf::from("/opt/jnam/web/static")
         } else {
             PathBuf::from("/home/ilia/nam/web/static")
         };

@@ -102,15 +102,7 @@ cleanup() {
     echo "[jnam] Stopping rig and pedalboard components..."
     kill $JALV_PID $CAB_PID $NAM_FKEEP 2>/dev/null || true
     rm -f "$NAM_FIFO"
-    python3 -c "
-import sys, os
-sys.path.insert(0, '$NAM_DIR/web')
-try:
-    import pedalboard
-    pedalboard.stop_all_pedals()
-except Exception:
-    pass
-" 2>/dev/null || true
+    pkill -TERM -f "jalv -n pedal_" 2>/dev/null || true
 }
 
 TERMINATED=0
