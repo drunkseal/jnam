@@ -35,7 +35,7 @@ JNAM turns any Linux SBC (Orange Pi, Raspberry Pi, Radxa) or PC into a dedicated
 
 - Linux with ALSA and JACK2, including the JACK tools `jack_lsp`, `jack_connect`, `jack_disconnect`, `jack_wait`, and `jack_bufsize`
 - LV2 tools and hosts: `jalv`, `jconvolver`, `lv2ls`, `lv2info`
-- Neural Amp Modeler LV2 plugin installed in `/usr/lib/lv2/neural_amp_modeler.lv2` or `~/.lv2/neural_amp_modeler.lv2`
+- [Neural Amp Modeler LV2 plugin](https://github.com/mikeoliphant/neural-amp-modeler-lv2) installed in `/usr/lib/lv2/neural_amp_modeler.lv2` or `~/.lv2/neural_amp_modeler.lv2` (see the repository for build and installation instructions)
 - `python3` for the `jnam` CLI
 - `curl`, `sudo`, `systemd`, `pkill` (`procps`), and `taskset` (`util-linux`)
 - Optional: `chrt` (`util-linux`) for real-time metronome scheduling, `alsa-utils`, `aj-snapshot`, `sox`
