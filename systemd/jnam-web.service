@@ -12,7 +12,7 @@ Group=audio
 Environment=JNAM_DIR=/var/lib/jnam
 Environment=JNAM_STATIC_DIR=/opt/jnam/web/static
 Environment=JACK_NO_START_SERVER=1
-ExecStart=/opt/jnam/bin/jnam-web 8080
+ExecStart=/opt/jnam/bin/jnam-web 80
 Restart=always
 RestartSec=3
 

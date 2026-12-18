@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>JNAM &bull; Real-Time Neural Amp Rig</title>
-  <link rel="stylesheet" href="style.css?v=2.3">
+  <link rel="stylesheet" href="style.css?v=2.7">
   <link rel="stylesheet" href="fonts/fonts.css">
 </head>
 <body class="daw-workspace">
@@ -89,7 +89,49 @@
     <section class="patchbay-card">
       <div class="patchbay-header">
         <span class="patchbay-title">SIGNAL ROUTING MATRIX</span>
-        <span class="patchbay-status">DIRECT HARDWARE BUS &bull; ZERO LATENCY</span>
+        <div class="patchbay-header-right">
+          <div class="level-meter" id="input-meter" title="Live input level (RMS bar, peak marker)">
+            <span class="level-meter-label">IN</span>
+            <div class="level-bars">
+              <div class="level-row">
+                <span class="level-ch">L</span>
+                <div class="level-track">
+                  <div class="level-fill" id="meter-in-rms-l"></div>
+                  <div class="level-peak-line" id="meter-in-peak-l"></div>
+                </div>
+              </div>
+              <div class="level-row">
+                <span class="level-ch">R</span>
+                <div class="level-track">
+                  <div class="level-fill" id="meter-in-rms-r"></div>
+                  <div class="level-peak-line" id="meter-in-peak-r"></div>
+                </div>
+              </div>
+            </div>
+            <span class="level-readout" id="meter-in-db">-&#8734; dB</span>
+          </div>
+          <div class="level-meter" id="output-meter" title="Live output level (RMS bar, peak marker)">
+            <span class="level-meter-label">OUT</span>
+            <div class="level-bars">
+              <div class="level-row">
+                <span class="level-ch">L</span>
+                <div class="level-track">
+                  <div class="level-fill" id="meter-rms-l"></div>
+                  <div class="level-peak-line" id="meter-peak-l"></div>
+                </div>
+              </div>
+              <div class="level-row">
+                <span class="level-ch">R</span>
+                <div class="level-track">
+                  <div class="level-fill" id="meter-rms-r"></div>
+                  <div class="level-peak-line" id="meter-peak-r"></div>
+                </div>
+              </div>
+            </div>
+            <span class="level-readout" id="meter-db">-&#8734; dB</span>
+          </div>
+          <span class="patchbay-status">DIRECT HARDWARE BUS &bull; ZERO LATENCY</span>
+        </div>
       </div>
       <div class="patchbay-strip" id="patchbay-strip">
         <div class="chain-node active" id="node-in">
@@ -101,7 +143,7 @@
           </div>
           <div class="node-content">
             <span class="node-label">CAPTURE</span>
-            <span class="node-sub" id="chain-in-label">In 1 + 2</span>
+            <span class="node-sub" id="chain-in-label">Inputs 1 + 2</span>
           </div>
         </div>
 
@@ -201,17 +243,72 @@
           </div>
           <div class="node-content">
             <span class="node-label">PLAYBACK</span>
-            <span class="node-sub" id="chain-out-label">Stereo</span>
+            <span class="node-sub" id="chain-out-label">Outputs 1 + 2</span>
           </div>
         </div>
       </div>
     </section>
 
+    <!-- Section Tabs -->
+    <nav class="rack-tabs" role="tablist" aria-label="Controller sections">
+      <button type="button" class="rack-tab-btn active" data-tab="live" role="tab" aria-selected="true">
+        <span class="rack-tab-led"></span>LIVE
+      </button>
+      <button type="button" class="rack-tab-btn" data-tab="presets" role="tab" aria-selected="false">
+        <span class="rack-tab-led"></span>PRESETS
+      </button>
+      <button type="button" class="rack-tab-btn" data-tab="library" role="tab" aria-selected="false">
+        <span class="rack-tab-led"></span>LIBRARY
+      </button>
+      <button type="button" class="rack-tab-btn" data-tab="setup" role="tab" aria-selected="false">
+        <span class="rack-tab-led"></span>SETUP
+      </button>
+    </nav>
+
     <!-- Main Rack Unit Grid -->
     <main class="rack-grid">
 
+      <!-- Module: Live Preset Switcher -->
+      <section class="rack-card module-presets tab-section" data-tab="live">
+        <div class="card-rack-ears"></div>
+        <div class="card-header">
+          <div class="card-title">
+            <span class="rack-indicator amber"></span>
+            <span>LIVE PRESETS</span>
+          </div>
+          <div class="preset-header-actions">
+            <span class="preset-live-status" id="preset-live-status"></span>
+            <button type="button" class="btn-preset-save" id="btn-preset-save-live" title="Save the current tone as a new preset">+ SAVE CURRENT</button>
+          </div>
+        </div>
+        <div class="card-body preset-live-body">
+          <div class="preset-bar" id="preset-live-bar"></div>
+        </div>
+      </section>
+
+      <!-- Module: Preset Manager -->
+      <section class="rack-card module-preset-manager tab-section" data-tab="presets" hidden>
+        <div class="card-rack-ears"></div>
+        <div class="card-header">
+          <div class="card-title">
+            <span class="rack-indicator purple"></span>
+            <span>PRESET MANAGER</span>
+          </div>
+          <span class="badge" id="preset-count-badge">0 PRESETS</span>
+        </div>
+        <div class="card-body preset-manager-body">
+          <div class="preset-new-row">
+            <input type="text" id="input-preset-name" class="preset-name-input" maxlength="60" placeholder="Name for the current tone..." autocomplete="off">
+            <button type="button" class="btn-preset-primary" id="btn-preset-save-new">SAVE CURRENT AS NEW</button>
+          </div>
+          <div id="preset-manager-message" class="preset-message" hidden></div>
+          <div id="preset-manager-list" class="preset-manager-list"></div>
+          <p class="preset-hint">A preset saves the amp model, cabinet IR and mode, pedalboard plugins and settings, input/output gains, and DSP quality. Tap a preset on LIVE to switch instantly.</p>
+        </div>
+      </section>
+
       <!-- Module: Modular Virtual Pedalboard FX Chain (Full Width Rack) -->
-      <section class="rack-card module-pedalboard">
+      <section class="rack-card module-pedalboard tab-section" data-tab="live">
         <div class="card-rack-ears"></div>
         <div class="card-header">
           <div class="card-title">
@@ -238,7 +335,7 @@
       </section>
 
       <!-- Module: Model & IR Library Manager -->
-      <section class="rack-card module-library">
+      <section class="rack-card module-library tab-section" data-tab="library" hidden>
         <div class="card-rack-ears"></div>
         <div class="card-header">
           <div class="card-title">
@@ -285,7 +382,7 @@
       </section>
 
       <!-- Module 1: Amp Model Unit -->
-      <section class="rack-card module-nam">
+      <section class="rack-card module-nam tab-section" data-tab="live">
         <div class="card-rack-ears"></div>
         <div class="card-header">
           <div class="card-title">
@@ -311,7 +408,7 @@
       </section>
 
       <!-- Module 2: Cabinet IR & Bypass Unit -->
-      <section class="rack-card module-cab">
+      <section class="rack-card module-cab tab-section" data-tab="live">
         <div class="card-rack-ears"></div>
         <div class="card-header">
           <div class="card-title">
@@ -355,7 +452,7 @@
       </section>
 
       <!-- Module 3: Audio Hardware & Routing Matrix -->
-      <section class="rack-card module-hw">
+      <section class="rack-card module-hw tab-section" data-tab="setup" hidden>
         <div class="card-rack-ears"></div>
         <div class="card-header">
           <div class="card-title">
@@ -376,38 +473,12 @@
           <div class="channel-routing-grid">
             <div class="routing-control-group">
               <label class="field-label">HARDWARE INPUT ROUTING</label>
-              <div class="channel-btn-group" id="in-channel-group">
-                <button class="chan-btn active" data-chan="both">
-                  <span class="chan-led"></span>
-                  <span>Both (1+2)</span>
-                </button>
-                <button class="chan-btn" data-chan="1">
-                  <span class="chan-led"></span>
-                  <span>In 1 (Mic)</span>
-                </button>
-                <button class="chan-btn" data-chan="2">
-                  <span class="chan-led"></span>
-                  <span>In 2 (Guitar)</span>
-                </button>
-              </div>
+              <div class="channel-btn-group" id="in-channel-group"></div>
             </div>
 
             <div class="routing-control-group">
               <label class="field-label">MASTER OUTPUT ROUTING</label>
-              <div class="channel-btn-group" id="out-channel-group">
-                <button class="chan-btn active" data-chan="stereo">
-                  <span class="chan-led"></span>
-                  <span>Stereo (1+2)</span>
-                </button>
-                <button class="chan-btn" data-chan="1">
-                  <span class="chan-led"></span>
-                  <span>Left (1)</span>
-                </button>
-                <button class="chan-btn" data-chan="2">
-                  <span class="chan-led"></span>
-                  <span>Right (2)</span>
-                </button>
-              </div>
+              <div class="channel-btn-group" id="out-channel-group"></div>
             </div>
           </div>
 
@@ -431,16 +502,12 @@
         </div>
       </section>
 
-      <!-- Module 4: Console Faders & DSP Quality -->
-      <section class="rack-card module-dsp">
+      <!-- Module 4: Console Faders -->
+      <section class="rack-card module-dsp tab-section" data-tab="live">
         <div class="card-rack-ears"></div>
         <div class="card-header">
           <div class="card-title">
-            <span class="rack-indicator amber"></span> CONSOLE GAIN & DSP QUALITY
-          </div>
-          <div class="quality-toggle-group">
-            <button class="quality-btn active" data-quality="1.0" id="btn-quality-full">FULL</button>
-            <button class="quality-btn" data-quality="0.0" id="btn-quality-lite">LITE</button>
+            <span class="rack-indicator amber"></span> CONSOLE GAIN
           </div>
         </div>
         <div class="card-body console-gain-body">
@@ -487,6 +554,23 @@
               </div>
             </div>
           </div>
+        </div>
+      </section>
+
+      <!-- Module: Engine DSP Quality (Setup tab) -->
+      <section class="rack-card module-quality tab-section" data-tab="setup" hidden>
+        <div class="card-rack-ears"></div>
+        <div class="card-header">
+          <div class="card-title">
+            <span class="rack-indicator amber"></span> ENGINE DSP QUALITY
+          </div>
+          <div class="quality-toggle-group">
+            <button class="quality-btn active" data-quality="1.0" id="btn-quality-full">FULL</button>
+            <button class="quality-btn" data-quality="0.0" id="btn-quality-lite">LITE</button>
+          </div>
+        </div>
+        <div class="card-body quality-hint-body">
+          <p class="quality-hint">FULL mode uses higher oversampling for NAM. LITE mode lowers CPU load on heavy models.</p>
         </div>
       </section>
     </main>
@@ -822,6 +906,6 @@
     </div>
   </div>
 
-  <script src="app.js?v=2.4"></script>
+  <script src="app.js?v=2.9"></script>
 </body>
 </html>

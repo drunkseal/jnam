@@ -2,15 +2,13 @@ use crate::config::Config;
 use crate::fifo::{send_fifo, FIFO_PATH};
 use crate::models::is_cab_effective_enabled;
 use crate::pedalboard::{apply_jack_routing_live, get_pedalboard};
-use axum::response::sse::Event;
+use axum::extract::ws::{Message, WebSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command as TokioCommand;
-use tokio_stream::wrappers::LinesStream;
-use tokio_stream::StreamExt;
 
 pub struct TunerManager {
     pub active: Arc<AtomicBool>,
@@ -62,11 +60,12 @@ impl TunerManager {
     }
 }
 
-pub async fn start_tuner_stream(
+pub async fn handle_tuner_socket(
+    mut socket: WebSocket,
     cfg: Config,
     tuner: Arc<TunerManager>,
     output_level: f64,
-) -> Result<impl tokio_stream::Stream<Item = Result<Event, std::convert::Infallible>>, String> {
+) {
     tuner.active.store(true, Ordering::SeqCst);
 
     // Mute playback during tuning
@@ -82,60 +81,71 @@ pub async fn start_tuner_stream(
     send_fifo(FIFO_PATH, "output_level = -90.0");
 
     let in_chan = crate::audio::get_input_channel(&cfg.in_chan_file);
-    let target_port = if in_chan == "1" {
-        "system:capture_1"
-    } else {
-        "system:capture_2"
+    let target_port = crate::audio::input_ports(&in_chan)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "system:capture_1".to_string());
+
+    let Some(tuner_bin) = TunerManager::find_tuner_bin(&cfg.nam_dir) else {
+        let _ = socket
+            .send(Message::Text(
+                "{\"active\":false,\"error\":\"jnam-tuner binary not found\"}".into(),
+            ))
+            .await;
+        tuner.stop(&cfg, output_level);
+        return;
     };
 
-    let tuner_bin = TunerManager::find_tuner_bin(&cfg.nam_dir)
-        .ok_or_else(|| "jnam-tuner binary not found".to_string())?;
-
-    let mut child = TokioCommand::new(tuner_bin)
-        .arg(target_port)
+    let mut child = match TokioCommand::new(tuner_bin)
+        .arg(&target_port)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("Failed to spawn tuner: {}", e))?;
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = format!(
+                "{{\"active\":false,\"error\":\"Failed to spawn tuner: {}\"}}",
+                e.to_string().replace('"', "'")
+            );
+            let _ = socket.send(Message::Text(msg.into())).await;
+            tuner.stop(&cfg, output_level);
+            return;
+        }
+    };
 
-    let stdout = child.stdout.take().ok_or("Failed to capture stdout")?;
-    let reader = BufReader::new(stdout);
-    let lines = LinesStream::new(reader.lines());
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        tuner.stop(&cfg, output_level);
+        return;
+    };
+    let mut lines = BufReader::new(stdout).lines();
 
-    let tuner_clone = tuner.clone();
-    let cfg_clone = cfg.clone();
-
-    // Stream lines and restore on termination
-    struct CleanupOnDrop {
-        tuner: Arc<TunerManager>,
-        cfg: Config,
-        output_level: f64,
-        child: Option<tokio::process::Child>,
-    }
-
-    impl Drop for CleanupOnDrop {
-        fn drop(&mut self) {
-            if let Some(mut c) = self.child.take() {
-                let _ = c.start_kill();
-            }
-            self.tuner.stop(&self.cfg, self.output_level);
+    loop {
+        tokio::select! {
+            line = lines.next_line() => match line {
+                Ok(Some(line)) => {
+                    if socket.send(Message::Text(line.into())).await.is_err() {
+                        break;
+                    }
+                }
+                _ => break,
+            },
+            incoming = socket.recv() => match incoming {
+                Some(Ok(Message::Close(_))) | None => break,
+                Some(Ok(Message::Ping(payload))) => {
+                    if socket.send(Message::Pong(payload)).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Err(_)) => break,
+                _ => {}
+            },
         }
     }
 
-    let cleanup = Arc::new(tokio::sync::Mutex::new(CleanupOnDrop {
-        tuner: tuner_clone,
-        cfg: cfg_clone,
-        output_level,
-        child: Some(child),
-    }));
-
-    let stream = lines.map(move |line_res| {
-        let _keep_alive = cleanup.clone();
-        match line_res {
-            Ok(line) => Ok(Event::default().data(line)),
-            Err(_) => Ok(Event::default().data("")),
-        }
-    });
-
-    Ok(stream)
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    tuner.stop(&cfg, output_level);
 }

@@ -9,6 +9,7 @@ import glob
 import json
 import subprocess
 import argparse
+import urllib.request
 
 NAM_DIR = os.environ.get("JNAM_DIR", os.path.expanduser("~/nam"))
 MODELS_DIR = os.path.join(NAM_DIR, "models")
@@ -113,37 +114,44 @@ def set_audio_device(dev):
     with open(AUDIO_DEV_FILE, "w") as f:
         f.write(dev.strip() + "\n")
 
+def _valid_chan_num(val):
+    return val.isdigit() and 1 <= int(val) <= 64
+
 def get_input_channel():
     if os.path.exists(IN_CHAN_FILE):
         try:
             with open(IN_CHAN_FILE, "r") as f:
                 val = f.read().strip().lower()
-                if val in ["both", "1", "2"]:
+                if val == "both" or _valid_chan_num(val):
                     return val
         except Exception:
             pass
     return "both"
 
 def set_input_channel(chan):
-    os.makedirs(NAM_DIR, exist_ok=True)
-    with open(IN_CHAN_FILE, "w") as f:
-        f.write(chan.strip().lower() + "\n")
+    val = chan.strip().lower()
+    if val == "both" or _valid_chan_num(val):
+        os.makedirs(NAM_DIR, exist_ok=True)
+        with open(IN_CHAN_FILE, "w") as f:
+            f.write(val + "\n")
 
 def get_output_channel():
     if os.path.exists(OUT_CHAN_FILE):
         try:
             with open(OUT_CHAN_FILE, "r") as f:
                 val = f.read().strip().lower()
-                if val in ["stereo", "1", "2"]:
+                if val == "stereo" or _valid_chan_num(val):
                     return val
         except Exception:
             pass
     return "stereo"
 
 def set_output_channel(chan):
-    os.makedirs(NAM_DIR, exist_ok=True)
-    with open(OUT_CHAN_FILE, "w") as f:
-        f.write(chan.strip().lower() + "\n")
+    val = chan.strip().lower()
+    if val == "stereo" or _valid_chan_num(val):
+        os.makedirs(NAM_DIR, exist_ok=True)
+        with open(OUT_CHAN_FILE, "w") as f:
+            f.write(val + "\n")
 
 def get_alsa_cards():
     cards = []
@@ -302,9 +310,9 @@ def cmd_status(args=None):
     print(f"  {BOLD}Buffer & Latency:{RESET}    {GREEN}{hw_p['buffer_size']} samples{RESET} {DIM}({hw_p['latency_ms']} ms @ {hw_p['sample_rate']} Hz, {hw_p['periods']} periods){RESET}")
 
     in_chan = get_input_channel()
-    in_desc = "Input 1 (Mic) & Input 2 (Guitar) [Summed]" if in_chan == "both" else (f"Input {in_chan} Only")
+    in_desc = "Inputs 1 + 2" if in_chan == "both" else (f"Input {in_chan} Only")
     out_chan = get_output_channel()
-    out_desc = "Stereo (Playback 1 & 2)" if out_chan == "stereo" else (f"Playback {out_chan} Only")
+    out_desc = "Outputs 1 + 2" if out_chan == "stereo" else (f"Output {out_chan} Only")
     print(f"  {BOLD}Input Channel:{RESET}       {CYAN}{in_desc}{RESET}")
     print(f"  {BOLD}Output Channel:{RESET}      {CYAN}{out_desc}{RESET}")
 
@@ -350,7 +358,7 @@ def cmd_status(args=None):
         print(f"    {DIM}PID   CPU  RTPRIO  COMMAND         %CPU  %MEM{RESET}")
         matched = False
         for line in ps_out.splitlines():
-            if any(k in line for k in ["jackd", "jalv", "jconvolver", "aj-snapshot"]):
+            if any(k in line for k in ["jackd", "jalv", "jnam-nam", "jconvolver", "aj-snapshot"]):
                 print(f"    {line.strip()}")
                 matched = True
         if not matched:
@@ -613,10 +621,6 @@ def cmd_model(args):
             print("\nCancelled.")
             return
 
-    if os.path.lexists(CURRENT_MODEL):
-        os.remove(CURRENT_MODEL)
-    os.symlink(target, CURRENT_MODEL)
-
     print(f"\n{GREEN}Selected Model:{RESET} {os.path.basename(target)}")
 
     meta = get_model_metadata(target)
@@ -628,8 +632,24 @@ def cmd_model(args):
         else:
             print(f"  {CYAN}[Auto-Cab]{RESET} Model is DI / Direct capture. Cab IR automatically {GREEN}ENABLED{RESET}.")
 
-    print("Reloading JNAM engine...")
-    restart_service()
+    print("Reloading NAM engine...")
+    switched = False
+    try:
+        req = urllib.request.Request(
+            "http://127.0.0.1:80/api/model",
+            data=json.dumps({"path": target}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            result = json.loads(resp.read().decode())
+        switched = bool(result.get("success"))
+    except Exception:
+        switched = False
+    if not switched:
+        if os.path.lexists(CURRENT_MODEL):
+            os.remove(CURRENT_MODEL)
+        os.symlink(target, CURRENT_MODEL)
+        restart_service()
     cmd_status()
 
 def cmd_ir(args):
@@ -730,7 +750,7 @@ def cmd_test(args):
         print(f"{RED}Error: jnam-tone binary not found. Build it with 'make'.{RESET}\n")
 
 def cmd_web(args):
-    port = args.port or 8080
+    port = args.port or 80
     script_dir = os.path.dirname(os.path.realpath(__file__))
     candidates = [
         os.path.join(script_dir, "jnam-web"),
@@ -807,7 +827,7 @@ def main():
 
     # web
     p_web = subparsers.add_parser("web", help="Start the Web UI controller server")
-    p_web.add_argument("--port", type=int, default=8080, help="Port to listen on (default: 8080)")
+    p_web.add_argument("--port", type=int, default=80, help="Port to listen on (default: 80)")
     p_web.add_argument("--host", default="0.0.0.0", help="Host interface (default: 0.0.0.0)")
 
     # test

@@ -1,18 +1,22 @@
+use crate::modhost;
 use crate::plugins::{get_plugins_catalog, FEATURED_PLUGINS};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::ffi::CString;
-use std::fs::{self, File};
-use std::os::unix::io::RawFd;
+use std::fs;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+fn unassigned_instance() -> i32 {
+    -1
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PedalSlot {
     pub id: String,
+    #[serde(default = "unassigned_instance")]
+    pub instance: i32,
     pub uri: String,
     pub name: String,
     pub category: String,
@@ -50,6 +54,7 @@ pub fn default_pedalboard() -> Pedalboard {
         slots: vec![
             PedalSlot {
                 id: "pedal_ts9".to_string(),
+                instance: 0,
                 uri: "http://guitarix.sourceforge.net/plugins/gxts9#ts9sim".to_string(),
                 name: "GxTubeScreamer".to_string(),
                 category: "distortion".to_string(),
@@ -60,6 +65,7 @@ pub fn default_pedalboard() -> Pedalboard {
             },
             PedalSlot {
                 id: "pedal_delay".to_string(),
+                instance: 1,
                 uri: "http://guitarix.sourceforge.net/plugins/gx_delay_stereo#_delay_stereo".to_string(),
                 name: "GxDelay-Stereo".to_string(),
                 category: "delay".to_string(),
@@ -70,6 +76,7 @@ pub fn default_pedalboard() -> Pedalboard {
             },
             PedalSlot {
                 id: "pedal_reverb".to_string(),
+                instance: 2,
                 uri: "http://guitarix.sourceforge.net/plugins/gx_reverb_stereo#_reverb_stereo".to_string(),
                 name: "GxReverb-Stereo".to_string(),
                 category: "reverb".to_string(),
@@ -82,10 +89,44 @@ pub fn default_pedalboard() -> Pedalboard {
     }
 }
 
+fn migrate_instances(pb: &mut Pedalboard) -> bool {
+    let mut changed = false;
+    let mut used: HashSet<i32> = HashSet::new();
+    for slot in pb.slots.iter_mut() {
+        if slot.instance < 0 || slot.instance > 9990 || used.contains(&slot.instance) {
+            let mut n = 0;
+            while used.contains(&n) {
+                n += 1;
+            }
+            slot.instance = n;
+            changed = true;
+        }
+        used.insert(slot.instance);
+    }
+    changed
+}
+
+/// Make sure every slot has a valid, unique mod-host instance number.
+pub fn prepare_pedalboard(pb: &mut Pedalboard) {
+    migrate_instances(pb);
+}
+
+fn next_free_instance(slots: &[PedalSlot]) -> i32 {
+    let used: HashSet<i32> = slots.iter().map(|s| s.instance).collect();
+    let mut n = 0;
+    while used.contains(&n) && n <= 9990 {
+        n += 1;
+    }
+    n.min(9990)
+}
+
 pub fn get_pedalboard(path: &Path) -> Pedalboard {
     if path.exists() {
         if let Ok(content) = fs::read_to_string(path) {
-            if let Ok(pb) = serde_json::from_str::<Pedalboard>(&content) {
+            if let Ok(mut pb) = serde_json::from_str::<Pedalboard>(&content) {
+                if migrate_instances(&mut pb) {
+                    save_pedalboard(path, &pb);
+                }
                 return pb;
             }
         }
@@ -109,198 +150,119 @@ pub fn is_jack_ready() -> bool {
         .unwrap_or(false)
 }
 
-struct ActivePedal {
-    child: Child,
-    fifo_path: String,
-    pipe_fd: RawFd,
-    #[allow(dead_code)]
-    uri: String,
+fn effect_prefix(instance: i32) -> String {
+    format!("effect_{}:", instance)
 }
 
-pub struct PedalboardManager {
-    active: Mutex<HashMap<String, ActivePedal>>,
+fn jack_has_effect(instance: i32) -> bool {
+    let prefix = effect_prefix(instance);
+    Command::new("jack_lsp")
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|l| l.starts_with(&prefix))
+        })
+        .unwrap_or(false)
 }
+
+fn wait_for_effect_ports(instance: i32, timeout_ms: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        if jack_has_effect(instance) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+pub struct PedalboardManager;
 
 impl PedalboardManager {
     pub fn new() -> Self {
-        Self {
-            active: Mutex::new(HashMap::new()),
-        }
+        Self
     }
 
-    pub fn start_pedal_process(
-        &self,
-        slot_id: &str,
-        uri: &str,
-        initial_params: Option<&HashMap<String, f64>>,
-    ) -> bool {
-        {
-            let mut guard = self.active.lock().unwrap();
-            if let Some(pedal) = guard.get_mut(slot_id) {
-                if let Ok(None) = pedal.child.try_wait() {
-                    return true;
-                }
+    /// Load one slot into mod-host and apply its parameters and bypass state.
+    pub fn ensure_pedal_loaded(&self, slot: &PedalSlot) -> bool {
+        if modhost::is_loaded(slot.instance) {
+            if jack_has_effect(slot.instance) {
+                return true;
             }
+            // mod-host restarted since we loaded it.
+            modhost::mark_unloaded(slot.instance);
         }
-        self.stop_pedal_process(slot_id);
 
         if !is_jack_ready() {
             return false;
         }
 
-        let fifo_path = format!("/tmp/nam_{}.fifo", slot_id);
-        if Path::new(&fifo_path).exists() {
-            let _ = fs::remove_file(&fifo_path);
-        }
-
-        unsafe {
-            let c_path = CString::new(fifo_path.as_str()).unwrap();
-            libc::mkfifo(c_path.as_ptr(), 0o666);
-        }
-
-        let pipe_fd = unsafe {
-            let c_path = CString::new(fifo_path.as_str()).unwrap();
-            libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK)
-        };
-
-        let fifo_file = match File::open(&fifo_path) {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!("[pedalboard] Error opening fifo {}: {}", fifo_path, e);
+        if !modhost::add(&slot.uri, slot.instance) {
+            // The instance can be left over from an earlier run.
+            modhost::remove(slot.instance);
+            if !modhost::add(&slot.uri, slot.instance) {
+                eprintln!(
+                    "[pedalboard] mod-host could not load {} (instance {})",
+                    slot.name, slot.instance
+                );
                 return false;
             }
-        };
+        }
 
-        match Command::new("taskset")
-            .args(["-c", "2", "jalv", "-n", slot_id, uri])
-            .stdin(Stdio::from(fifo_file))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(mut child) => {
-                let target_port_prefix = format!("{}:", slot_id);
-                let mut ready = false;
-                for _ in 0..160 {
-                    if let Ok(Some(_)) = child.try_wait() {
-                        break;
-                    }
-                    if let Ok(output) = Command::new("jack_lsp").output() {
-                        let text = String::from_utf8_lossy(&output.stdout);
-                        if text.lines().any(|l| l.starts_with(&target_port_prefix)) {
-                            ready = true;
-                            break;
-                        }
-                    }
-                    thread::sleep(Duration::from_millis(50));
-                }
+        if !wait_for_effect_ports(slot.instance, 5000) {
+            eprintln!(
+                "[pedalboard] mod-host did not create JACK ports for {} (instance {})",
+                slot.name, slot.instance
+            );
+            modhost::remove(slot.instance);
+            return false;
+        }
 
-                if !ready {
-                    eprintln!(
-                        "[pedalboard] Pedal {} did not register JACK ports in time",
-                        slot_id
-                    );
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    if pipe_fd >= 0 {
-                        unsafe {
-                            libc::close(pipe_fd);
-                        }
-                    }
-                    let _ = fs::remove_file(&fifo_path);
-                    return false;
-                }
-
-                if let Some(params) = initial_params {
-                    if pipe_fd >= 0 {
-                        for (k, v) in params {
-                            let line = format!("{} = {:.6}\n", k, v);
-                            unsafe {
-                                libc::write(pipe_fd, line.as_ptr() as *const libc::c_void, line.len());
-                            }
-                        }
-                    }
-                }
-
-                let mut guard = self.active.lock().unwrap();
-                guard.insert(
-                    slot_id.to_string(),
-                    ActivePedal {
-                        child,
-                        fifo_path,
-                        pipe_fd,
-                        uri: uri.to_string(),
-                    },
+        for (k, v) in &slot.params {
+            if !modhost::param_set(slot.instance, k, *v) {
+                eprintln!(
+                    "[pedalboard] Failed to set {} on {} (instance {})",
+                    k, slot.name, slot.instance
                 );
-                true
-            }
-            Err(e) => {
-                eprintln!("[pedalboard] Error spawning jalv for {}: {}", slot_id, e);
-                if pipe_fd >= 0 {
-                    unsafe { libc::close(pipe_fd); }
-                }
-                let _ = fs::remove_file(&fifo_path);
-                false
             }
         }
+        modhost::bypass(slot.instance, !slot.enabled);
+        modhost::mark_loaded(slot.instance);
+        true
     }
 
-    pub fn stop_pedal_process(&self, slot_id: &str) {
-        let mut guard = self.active.lock().unwrap();
-        if let Some(mut pedal) = guard.remove(slot_id) {
-            if pedal.pipe_fd >= 0 {
-                unsafe {
-                    libc::write(pedal.pipe_fd, b"QUIT\n".as_ptr() as *const libc::c_void, 5);
-                    libc::close(pedal.pipe_fd);
-                }
-            }
-            let _ = pedal.child.kill();
-            let _ = pedal.child.wait();
-            let _ = fs::remove_file(&pedal.fifo_path);
-        }
-
-        let pattern = format!("jalv -n {} ", slot_id);
-        let _ = Command::new("pkill")
-            .args(["-9", "-f", &pattern])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+    pub fn unload_slot(&self, instance: i32) {
+        modhost::remove(instance);
+        modhost::mark_unloaded(instance);
     }
 
-    pub fn send_pedal_param(&self, slot_id: &str, symbol: &str, value: f64, _pb_file: &Path) -> bool {
-        let guard = self.active.lock().unwrap();
-        if let Some(pedal) = guard.get(slot_id) {
-            if pedal.pipe_fd >= 0 {
-                let line = format!("{} = {:.6}\n", symbol, value);
-                let res = unsafe {
-                    libc::write(pedal.pipe_fd, line.as_ptr() as *const libc::c_void, line.len())
-                };
-                return res >= 0;
+    /// Load every saved slot into mod-host, including disabled (bypassed) slots.
+    pub fn sync_all_pedals(&self, pb_file: &Path) {
+        let pb = get_pedalboard(pb_file);
+        let wanted: HashSet<i32> = pb.slots.iter().map(|s| s.instance).collect();
+        for inst in modhost::loaded_instances() {
+            if !wanted.contains(&inst) {
+                modhost::remove(inst);
+                modhost::mark_unloaded(inst);
             }
         }
-        false
-    }
-
-    pub fn ensure_all_pedals_running(&self, pb_file: &Path) {
         if !is_jack_ready() {
             return;
         }
-        let pb = get_pedalboard(pb_file);
         for slot in &pb.slots {
-            if slot.enabled {
-                self.start_pedal_process(&slot.id, &slot.uri, Some(&slot.params));
-            }
+            self.ensure_pedal_loaded(slot);
         }
     }
 
     pub fn stop_all_pedals(&self) {
-        let slot_ids: Vec<String> = {
-            let guard = self.active.lock().unwrap();
-            guard.keys().cloned().collect()
-        };
-        for id in slot_ids {
-            self.stop_pedal_process(&id);
+        for inst in modhost::loaded_instances() {
+            modhost::remove(inst);
+            modhost::mark_unloaded(inst);
         }
+        modhost::clear_loaded();
     }
 
     pub fn add_pedal(&self, uri: &str, position: &str, pb_file: &Path, cache_file: &Path) -> PedalSlot {
@@ -344,8 +306,10 @@ impl PedalboardManager {
             "post".to_string()
         };
 
+        let instance = next_free_instance(&pb.slots);
         let mut new_slot = PedalSlot {
             id: slot_id.clone(),
+            instance,
             uri: uri.to_string(),
             name,
             category,
@@ -358,10 +322,10 @@ impl PedalboardManager {
         pb.slots.push(new_slot.clone());
         save_pedalboard(pb_file, &pb);
 
-        if !self.start_pedal_process(&slot_id, uri, Some(&params)) {
+        if !self.ensure_pedal_loaded(&new_slot) {
             new_slot.enabled = false;
-            if let Some(last) = pb.slots.last_mut() {
-                last.enabled = false;
+            if let Some(slot) = pb.slots.iter_mut().find(|s| s.id == slot_id) {
+                slot.enabled = false;
             }
             save_pedalboard(pb_file, &pb);
         }
@@ -370,11 +334,14 @@ impl PedalboardManager {
 
     pub fn remove_pedal(&self, slot_id: &str, pb_file: &Path) -> bool {
         let mut pb = get_pedalboard(pb_file);
+        let instance = pb.slots.iter().find(|s| s.id == slot_id).map(|s| s.instance);
         let orig_len = pb.slots.len();
         pb.slots.retain(|s| s.id != slot_id);
         if pb.slots.len() != orig_len {
             save_pedalboard(pb_file, &pb);
-            self.stop_pedal_process(slot_id);
+            if let Some(inst) = instance {
+                self.unload_slot(inst);
+            }
             true
         } else {
             false
@@ -432,23 +399,33 @@ impl PedalboardManager {
             }
         }
 
-        let target = pb.slots[idx].clone();
+        let mut target = pb.slots[idx].clone();
         save_pedalboard(pb_file, &pb);
 
-        if enabled == Some(true) {
-            if !self.start_pedal_process(slot_id, &target.uri, Some(&target.params)) {
-                if let Some(t) = pb.slots.get_mut(idx) {
-                    t.enabled = false;
+        if let Some(en) = enabled {
+            if en {
+                if !self.ensure_pedal_loaded(&target) {
+                    target.enabled = false;
+                    if let Some(t) = pb.slots.get_mut(idx) {
+                        t.enabled = false;
+                    }
+                    save_pedalboard(pb_file, &pb);
+                    return Some(target);
                 }
-                save_pedalboard(pb_file, &pb);
-                return pb.slots.get(idx).cloned();
+                modhost::bypass(target.instance, false);
+            } else if modhost::is_loaded(target.instance) {
+                modhost::bypass(target.instance, true);
+            } else {
+                self.ensure_pedal_loaded(&target);
             }
-        } else if enabled == Some(false) {
-            self.stop_pedal_process(slot_id);
-        } else if let Some(ref p) = params {
-            for k in p.keys() {
-                let val = target.params.get(k).copied().unwrap_or(0.0);
-                self.send_pedal_param(slot_id, k, val, pb_file);
+        }
+
+        if let Some(ref p) = params {
+            if modhost::is_loaded(target.instance) {
+                for k in p.keys() {
+                    let val = target.params.get(k).copied().unwrap_or(0.0);
+                    modhost::param_set(target.instance, k, val);
+                }
             }
         }
 
@@ -475,30 +452,30 @@ pub fn build_connections_map(
 ) -> Vec<(String, String)> {
     let pre_slots: Vec<&PedalSlot> = slots
         .iter()
-        .filter(|s| s.enabled && s.position == "pre")
+        .filter(|s| modhost::is_loaded(s.instance) && s.position == "pre")
         .collect();
     let post_slots: Vec<&PedalSlot> = slots
         .iter()
-        .filter(|s| s.enabled && s.position == "post")
+        .filter(|s| modhost::is_loaded(s.instance) && s.position == "post")
         .collect();
 
-    let mut in_ports = Vec::new();
-    if in_chan == "both" || in_chan == "1" {
-        in_ports.push("system:capture_1".to_string());
-    }
-    if in_chan == "both" || in_chan == "2" {
-        in_ports.push("system:capture_2".to_string());
-    }
-    if in_ports.is_empty() {
-        in_ports.push("system:capture_1".to_string());
-    }
+    let in_ports = crate::audio::input_ports(in_chan);
 
     let mut connections = Vec::new();
+
+    // Tap the selected hardware inputs into the input level meter.
+    let meter_in_l = in_ports
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "system:capture_1".to_string());
+    let meter_in_r = in_ports.get(1).cloned().unwrap_or_else(|| meter_in_l.clone());
+    connections.push((meter_in_l, "jnam-meter:in_l".to_string()));
+    connections.push((meter_in_r, "jnam-meter:in_r".to_string()));
 
     // 1. Input -> PRE-Amp Pedals -> NAM
     let mut curr_sources = in_ports;
     for slot in pre_slots {
-        let sid = &slot.id;
+        let sid = format!("effect_{}", slot.instance);
         let (audio_in, audio_out) = get_slot_audio_ports(slot, cache_file);
         if audio_in.len() == 1 {
             for src in &curr_sources {
@@ -530,7 +507,7 @@ pub fn build_connections_map(
 
     // 3. CAB/NAM -> POST-Amp Pedals
     for slot in post_slots {
-        let sid = &slot.id;
+        let sid = format!("effect_{}", slot.instance);
         let (audio_in, audio_out) = get_slot_audio_ports(slot, cache_file);
         if audio_in.len() == 1 {
             connections.push((curr_l.clone(), format!("{}:{}", sid, audio_in[0])));
@@ -551,12 +528,17 @@ pub fn build_connections_map(
         }
     }
 
-    // 4. Final Stage -> System Playback
-    if out_chan == "stereo" || out_chan == "1" {
-        connections.push((curr_l, "system:playback_1".to_string()));
-    }
-    if out_chan == "stereo" || out_chan == "2" {
-        connections.push((curr_r, "system:playback_2".to_string()));
+    // 4. Final Stage -> System Playback and Output Level Meter
+    connections.push((curr_l.clone(), "jnam-meter:out_l".to_string()));
+    connections.push((curr_r.clone(), "jnam-meter:out_r".to_string()));
+    let out_ports = crate::audio::output_ports(out_chan);
+    if out_ports.len() >= 2 {
+        connections.push((curr_l, out_ports[0].clone()));
+        connections.push((curr_r, out_ports[1].clone()));
+    } else if let Some(out_p) = out_ports.first() {
+        let n = out_chan.parse::<u32>().unwrap_or(1);
+        let src = if n >= 2 && n % 2 == 0 { curr_r } else { curr_l };
+        connections.push((src, out_p.clone()));
     }
 
     // 5. Metronome Always Summed to Playback
@@ -703,8 +685,12 @@ pub fn apply_jack_routing_live(
         if jack.connections.contains(&(src.clone(), dst.clone())) {
             continue;
         }
-        let is_optional =
-            src.starts_with("jnam-metronome:") || dst.starts_with("jnam-metronome:");
+        let is_optional = src.starts_with("jnam-metronome:")
+            || dst.starts_with("jnam-metronome:")
+            || src.starts_with("jnam-meter:")
+            || dst.starts_with("jnam-meter:")
+            || src.starts_with("system:")
+            || dst.starts_with("system:");
         if !jack.ports.contains(src) || !jack.ports.contains(dst) {
             if !is_optional {
                 all_required_connected = false;
@@ -747,11 +733,11 @@ pub fn apply_jack_routing_when_ready(
     cache_file: &Path,
     timeout_ms: u64,
 ) -> bool {
-    let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     loop {
         let ok =
             apply_jack_routing_live(xml_path, in_chan, out_chan, cab_enabled, slots, cache_file);
-        if ok || std::time::Instant::now() >= deadline {
+        if ok || Instant::now() >= deadline {
             return ok;
         }
         thread::sleep(Duration::from_millis(200));

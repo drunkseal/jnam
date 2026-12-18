@@ -1,4 +1,4 @@
-// JNAM Reactive Controller with Real-Time Chromatic Tuner & SSE
+// JNAM Reactive Controller with Real-Time Chromatic Tuner, Level Meter & WebSockets
 const API = {
   status: '/api/status',
   models: '/api/models',
@@ -12,7 +12,7 @@ const API = {
   setFx: '/api/fx',
   setGain: '/api/gain',
   setQuality: '/api/quality',
-  tunerStream: '/api/tuner/stream',
+  tunerSocket: '/api/tuner/ws',
   tunerStop: '/api/tuner/stop',
   metronome: '/api/metronome',
   plugins: '/api/plugins',
@@ -22,8 +22,14 @@ const API = {
   pedalboardReorder: '/api/pedalboard/reorder',
   pedalboardSlot: '/api/pedalboard/slot',
   pedalboardClear: '/api/pedalboard/clear',
+  presets: '/api/presets',
+  presetSave: '/api/presets/save',
+  presetActivate: '/api/presets/activate',
+  presetRename: '/api/presets/rename',
+  presetDelete: '/api/presets/delete',
   service: '/api/service',
   poweroff: '/api/poweroff',
+  meter: '/api/meter',
   modelUpload: '/api/models/upload',
   modelRename: '/api/models/rename',
   modelDelete: '/api/models/delete',
@@ -34,7 +40,13 @@ const API = {
 
 let currentStatus = null;
 let isUserDraggingGain = false;
-let tunerEventSource = null;
+let tunerSocket = null;
+let meterSocket = null;
+let meterReconnectTimer = null;
+const meterState = {
+  out: { holdL: 0, holdR: 0 },
+  in: { holdL: 0, holdR: 0 },
+};
 
 // DOM Elements
 const headerMetaStats = document.getElementById('header-meta-stats');
@@ -46,6 +58,20 @@ const txtCpu = document.getElementById('txt-cpu');
 const btnRestart = document.getElementById('btn-restart');
 const btnStopAudio = document.getElementById('btn-stop-audio');
 const btnPoweroff = document.getElementById('btn-poweroff');
+const meterOutEls = {
+  rmsL: document.getElementById('meter-rms-l'),
+  rmsR: document.getElementById('meter-rms-r'),
+  peakL: document.getElementById('meter-peak-l'),
+  peakR: document.getElementById('meter-peak-r'),
+  readout: document.getElementById('meter-db'),
+};
+const meterInEls = {
+  rmsL: document.getElementById('meter-in-rms-l'),
+  rmsR: document.getElementById('meter-in-rms-r'),
+  peakL: document.getElementById('meter-in-peak-l'),
+  peakR: document.getElementById('meter-in-peak-r'),
+  readout: document.getElementById('meter-in-db'),
+};
 
 const patchbayStrip = document.getElementById('patchbay-strip');
 
@@ -95,6 +121,18 @@ let pedalDebounceTimers = {};
 let pendingPedalParams = {};
 let pendingPedalSaves = 0;
 let pedalboardSignature = '';
+let presetsState = { presets: [], active_id: null };
+let presetSwitching = false;
+
+// Preset Elements
+const presetLiveBar = document.getElementById('preset-live-bar');
+const presetLiveStatus = document.getElementById('preset-live-status');
+const btnPresetSaveLive = document.getElementById('btn-preset-save-live');
+const presetManagerList = document.getElementById('preset-manager-list');
+const presetCountBadge = document.getElementById('preset-count-badge');
+const inputPresetName = document.getElementById('input-preset-name');
+const btnPresetSaveNew = document.getElementById('btn-preset-save-new');
+const presetManagerMessage = document.getElementById('preset-manager-message');
 
 const stompDriveCard = document.getElementById('stomp-drive-card');
 const ledFxDrive = document.getElementById('led-fx-drive');
@@ -141,8 +179,6 @@ const cabModeButtons = document.querySelectorAll('.cab-mode-selector .mode-btn')
 // Hardware & Routing Elements
 const selectAudioDevice = document.getElementById('select-audio-device');
 const deviceBadge = document.getElementById('device-badge');
-const inChanButtons = document.querySelectorAll('#in-channel-group .chan-btn');
-const outChanButtons = document.querySelectorAll('#out-channel-group .chan-btn');
 const bufferButtons = document.querySelectorAll('#buffer-size-group .chan-btn');
 const footerHardwareInfo = document.getElementById('footer-hardware-info');
 
@@ -199,7 +235,7 @@ const metroStompText = document.getElementById('metro-stomp-text');
 
 // Fetch Status
 async function updateStatus() {
-  if (tunerEventSource) return; // Don't poll while in tuner mode
+  if (tunerSocket) return; // Don't poll while in tuner mode
   try {
     const res = await fetch(API.status);
     if (!res.ok) return;
@@ -241,7 +277,7 @@ function renderStatus(data) {
   if (nodeOut) nodeOut.classList.toggle('active', isRunning);
 
   // CPU
-  const cpuTotal = (data.telemetry.jalv_cpu + data.telemetry.jackd_cpu).toFixed(1);
+  const cpuTotal = (data.telemetry.jalv_cpu + data.telemetry.jackd_cpu + (data.telemetry.modhost_cpu || 0)).toFixed(1);
   txtCpu.textContent = `${cpuTotal}%`;
 
   // Model display
@@ -297,27 +333,17 @@ function renderStatus(data) {
   if (data.audio_hardware) {
     const hw = data.audio_hardware;
 
-    inChanButtons.forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.chan === hw.input_channel);
-    });
-    if (chainInLabel && hw.input_channel === 'both') {
-      chainInLabel.textContent = 'In 1 + 2';
-    } else if (chainInLabel && hw.input_channel === '1') {
-      chainInLabel.textContent = 'In 1 (Mic)';
-    } else if (chainInLabel) {
-      chainInLabel.textContent = 'In 2 (Guitar)';
+    if (chainInLabel) {
+      chainInLabel.textContent = hw.input_channel === 'both'
+        ? 'Inputs 1 + 2'
+        : `Input ${hw.input_channel || 1}`;
     }
-
-    outChanButtons.forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.chan === hw.output_channel);
-    });
-    if (chainOutLabel && hw.output_channel === 'stereo') {
-      chainOutLabel.textContent = 'Stereo';
-    } else if (chainOutLabel && hw.output_channel === '1') {
-      chainOutLabel.textContent = 'Left (1)';
-    } else if (chainOutLabel) {
-      chainOutLabel.textContent = 'Right (2)';
+    if (chainOutLabel) {
+      chainOutLabel.textContent = hw.output_channel === 'stereo'
+        ? 'Outputs 1 + 2'
+        : `Output ${hw.output_channel || 1}`;
     }
+    renderChannelControls(hw);
 
     let activeCardName = 'Auto-Detect';
     if (hw.available_cards) {
@@ -612,7 +638,8 @@ async function loadDevices() {
     data.cards.forEach(card => {
       const opt = document.createElement('option');
       opt.value = card.hw;
-      opt.textContent = `[${card.hw}] ${card.name} (${card.desc})`;
+      const caps = `${card.capture_channels || '?'} in / ${card.playback_channels || '?'} out`;
+      opt.textContent = `[${card.hw}] ${card.name} (${caps})`;
       if (card.hw === data.configured || (data.configured === 'auto' && card.is_active)) {
         opt.selected = true;
       }
@@ -621,6 +648,71 @@ async function loadDevices() {
   } catch (err) {
     console.error('Failed loading devices', err);
   }
+}
+
+// Build input/output options from the selected device channel counts
+let channelUiKey = '';
+
+function renderChanGroup(containerId, opts, selected, payloadKey) {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  el.innerHTML = '';
+  opts.forEach(opt => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'chan-btn' + (opt.value === selected ? ' active' : '');
+    btn.dataset.chan = opt.value;
+    const led = document.createElement('span');
+    led.className = 'chan-led';
+    const label = document.createElement('span');
+    label.textContent = opt.label;
+    btn.appendChild(led);
+    btn.appendChild(label);
+    btn.addEventListener('click', async () => {
+      el.querySelectorAll('.chan-btn').forEach(b => b.classList.toggle('active', b === btn));
+      try {
+        await fetch(API.setRouting, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ [payloadKey]: opt.value })
+        });
+        setTimeout(updateStatus, 200);
+      } catch (err) {
+        console.error(err);
+      }
+    });
+    el.appendChild(btn);
+  });
+}
+
+function renderChannelControls(hw) {
+  const capIn = Math.max(1, parseInt(hw.capture_channels, 10) || 2);
+  const capOut = Math.max(1, parseInt(hw.playback_channels, 10) || 2);
+
+  let selIn = String(hw.input_channel || 'both');
+  if (capIn < 2 && selIn === 'both') selIn = '1';
+  if (/^\d+$/.test(selIn) && parseInt(selIn, 10) > capIn) selIn = String(capIn);
+  if (!(selIn === 'both' || /^\d+$/.test(selIn))) selIn = capIn >= 2 ? 'both' : '1';
+
+  let selOut = String(hw.output_channel || 'stereo');
+  if (capOut < 2 && selOut === 'stereo') selOut = '1';
+  if (/^\d+$/.test(selOut) && parseInt(selOut, 10) > capOut) selOut = String(capOut);
+  if (!(selOut === 'stereo' || /^\d+$/.test(selOut))) selOut = capOut >= 2 ? 'stereo' : '1';
+
+  const key = `${capIn}|${capOut}|${selIn}|${selOut}`;
+  if (key === channelUiKey) return;
+  channelUiKey = key;
+
+  const inOpts = [];
+  if (capIn >= 2) inOpts.push({ value: 'both', label: 'Inputs 1 + 2' });
+  for (let i = 1; i <= capIn; i++) inOpts.push({ value: String(i), label: `Input ${i}` });
+
+  const outOpts = [];
+  if (capOut >= 2) outOpts.push({ value: 'stereo', label: 'Outputs 1 + 2' });
+  for (let i = 1; i <= capOut; i++) outOpts.push({ value: String(i), label: `Output ${i}` });
+
+  renderChanGroup('in-channel-group', inOpts, selIn, 'input_channel');
+  renderChanGroup('out-channel-group', outOpts, selOut, 'output_channel');
 }
 
 // ============================================================================
@@ -1021,13 +1113,17 @@ function openTuner() {
   renderStringPegs();
   resetTunerDisplay();
 
-  if (tunerEventSource) {
-    tunerEventSource.close();
+  if (tunerSocket) {
+    tunerSocket.onclose = null;
+    tunerSocket.close();
+    tunerSocket = null;
   }
 
-  tunerEventSource = new EventSource(API.tunerStream);
+  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  const ws = new WebSocket(`${proto}${location.host}${API.tunerSocket}`);
+  tunerSocket = ws;
 
-  tunerEventSource.onmessage = (event) => {
+  ws.onmessage = (event) => {
     try {
       const data = JSON.parse(event.data);
       renderTunerData(data);
@@ -1036,15 +1132,22 @@ function openTuner() {
     }
   };
 
-  tunerEventSource.onerror = (err) => {
-    console.warn('Tuner SSE disconnected', err);
+  ws.onclose = () => {
+    if (tunerSocket === ws) {
+      tunerSocket = null;
+    }
+  };
+
+  ws.onerror = (err) => {
+    console.warn('Tuner WebSocket disconnected', err);
   };
 }
 
 function closeTuner() {
-  if (tunerEventSource) {
-    tunerEventSource.close();
-    tunerEventSource = null;
+  if (tunerSocket) {
+    tunerSocket.onclose = null;
+    tunerSocket.close();
+    tunerSocket = null;
   }
   tunerOverlay.classList.add('hidden');
   resetTunerDisplay();
@@ -2006,14 +2109,10 @@ function renderSignalRoutingMatrix() {
   const slots = (pedalboardState && pedalboardState.slots) || [];
 
   // Capture label
-  let inLabel = 'In 1 + 2';
-  if (hw.input_channel === '1') inLabel = 'In 1 (Mic)';
-  else if (hw.input_channel === '2') inLabel = 'In 2 (Guitar)';
+  let inLabel = hw.input_channel === 'both' ? 'Inputs 1 + 2' : `Input ${hw.input_channel || 1}`;
 
   // Playback label
-  let outLabel = 'Stereo';
-  if (hw.output_channel === '1') outLabel = 'Left (1)';
-  else if (hw.output_channel === '2') outLabel = 'Right (2)';
+  let outLabel = hw.output_channel === 'stereo' ? 'Outputs 1 + 2' : `Output ${hw.output_channel || 1}`;
 
   // Model name
   let modelLabel = 'No Model';
@@ -2593,40 +2692,6 @@ selectAudioDevice.addEventListener('change', async (e) => {
   }
 });
 
-inChanButtons.forEach(btn => {
-  btn.addEventListener('click', async () => {
-    const chan = btn.dataset.chan;
-    inChanButtons.forEach(b => b.classList.toggle('active', b === btn));
-    try {
-      await fetch(API.setRouting, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ input_channel: chan })
-      });
-      setTimeout(updateStatus, 200);
-    } catch (err) {
-      console.error(err);
-    }
-  });
-});
-
-outChanButtons.forEach(btn => {
-  btn.addEventListener('click', async () => {
-    const chan = btn.dataset.chan;
-    outChanButtons.forEach(b => b.classList.toggle('active', b === btn));
-    try {
-      await fetch(API.setRouting, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ output_channel: chan })
-      });
-      setTimeout(updateStatus, 200);
-    } catch (err) {
-      console.error(err);
-    }
-  });
-});
-
 bufferButtons.forEach(btn => {
   btn.addEventListener('click', async () => {
     const bufSize = parseInt(btn.dataset.buf);
@@ -2933,7 +2998,386 @@ if (btnPoweroff) {
   });
 }
 
+// Live output level meter over WebSocket
+function meterPercent(value) {
+  const x = Math.max(0, Number(value) || 0);
+  if (x <= 1e-5) return 0;
+  const db = 20 * Math.log10(x);
+  return Math.max(0, Math.min(100, ((db + 60) / 60) * 100));
+}
+
+function renderMeterPair(state, rmsLv, rmsRv, peakLv, peakRv, els) {
+  if (!els || !els.rmsL || !els.rmsR) return;
+  const rmsL = Math.max(0, Number(rmsLv) || 0);
+  const rmsR = Math.max(0, Number(rmsRv) || 0);
+  const peakL = Math.max(0, Number(peakLv) || 0);
+  const peakR = Math.max(0, Number(peakRv) || 0);
+
+  state.holdL = Math.max(peakL, state.holdL * 0.95);
+  state.holdR = Math.max(peakR, state.holdR * 0.95);
+
+  els.rmsL.style.clipPath = `inset(0 ${100 - meterPercent(rmsL)}% 0 0)`;
+  els.rmsR.style.clipPath = `inset(0 ${100 - meterPercent(rmsR)}% 0 0)`;
+  if (els.peakL) els.peakL.style.left = `${meterPercent(state.holdL)}%`;
+  if (els.peakR) els.peakR.style.left = `${meterPercent(state.holdR)}%`;
+
+  if (els.readout) {
+    const maxPeak = Math.max(peakL, peakR);
+    if (maxPeak < 1e-5) {
+      els.readout.textContent = '-\u221e dB';
+    } else {
+      els.readout.textContent = `${(20 * Math.log10(maxPeak)).toFixed(1)} dB`;
+    }
+    els.readout.classList.toggle('clip', maxPeak >= 0.999);
+  }
+}
+
+function applyMeterFrame(data) {
+  renderMeterPair(meterState.out, data.rms_l, data.rms_r, data.peak_l, data.peak_r, meterOutEls);
+  renderMeterPair(meterState.in, data.in_rms_l, data.in_rms_r, data.in_peak_l, data.in_peak_r, meterInEls);
+}
+
+function connectMeter() {
+  if (!('WebSocket' in window)) return;
+  if (meterSocket && (meterSocket.readyState === 0 || meterSocket.readyState === 1)) return;
+  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  let ws;
+  try {
+    ws = new WebSocket(`${proto}${location.host}${API.meter}`);
+  } catch (err) {
+    meterReconnectTimer = setTimeout(() => { meterReconnectTimer = null; connectMeter(); }, 2000);
+    return;
+  }
+  meterSocket = ws;
+  ws.onmessage = (event) => {
+    if (document.hidden) return;
+    try {
+      applyMeterFrame(JSON.parse(event.data));
+    } catch (err) {}
+  };
+  ws.onclose = () => {
+    if (meterSocket === ws) meterSocket = null;
+    if (!meterReconnectTimer) {
+      meterReconnectTimer = setTimeout(() => { meterReconnectTimer = null; connectMeter(); }, 2000);
+    }
+  };
+  ws.onerror = () => {
+    try { ws.close(); } catch (err) {}
+  };
+}
+
+// ============================================================================
+// Presets
+// ============================================================================
+function setPresetStatus(text) {
+  if (presetLiveStatus) presetLiveStatus.textContent = text || '';
+}
+
+function showPresetMessage(text, isError) {
+  if (!presetManagerMessage) return;
+  presetManagerMessage.hidden = false;
+  presetManagerMessage.textContent = text;
+  presetManagerMessage.classList.toggle('error', !!isError);
+  presetManagerMessage.classList.toggle('success', !isError);
+}
+
+function setPresetControlsDisabled(disabled) {
+  document.querySelectorAll('.preset-btn, .preset-row-actions button, #btn-preset-save-live, #btn-preset-save-new').forEach(btn => {
+    btn.disabled = disabled;
+  });
+}
+
+async function presetRequest(url, body) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {})
+  });
+  let data = {};
+  try { data = await res.json(); } catch (e) {}
+  if (!res.ok) {
+    throw new Error(data.detail || `Request failed (${res.status})`);
+  }
+  return data;
+}
+
+function presetSummary(preset) {
+  const model = preset.model ? preset.model.split('/').pop().replace(/\.nam$/i, '') : 'No model';
+  const slots = (preset.pedalboard && preset.pedalboard.slots) || [];
+  const fx = slots.length ? `${slots.length} FX` : 'No FX';
+  return { model, fx, slots };
+}
+
+function renderPresetLiveBar() {
+  if (!presetLiveBar) return;
+  presetLiveBar.innerHTML = '';
+  const presets = presetsState.presets || [];
+  if (!presets.length) {
+    const empty = document.createElement('div');
+    empty.className = 'preset-empty';
+    empty.textContent = 'No presets yet. Set up a tone, then tap + SAVE CURRENT.';
+    presetLiveBar.appendChild(empty);
+    return;
+  }
+  presets.forEach((preset, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'preset-btn' + (preset.id === presetsState.active_id ? ' active' : '');
+    btn.dataset.id = preset.id;
+    btn.disabled = presetSwitching;
+
+    const index = document.createElement('span');
+    index.className = 'preset-btn-index';
+    index.textContent = String(idx + 1).padStart(2, '0');
+
+    const main = document.createElement('span');
+    main.className = 'preset-btn-main';
+    const name = document.createElement('span');
+    name.className = 'preset-btn-name';
+    name.textContent = preset.name;
+    const summary = presetSummary(preset);
+    const sub = document.createElement('span');
+    sub.className = 'preset-btn-sub';
+    sub.textContent = `${summary.model} • ${summary.fx}`;
+    main.appendChild(name);
+    main.appendChild(sub);
+
+    btn.appendChild(index);
+    btn.appendChild(main);
+    btn.addEventListener('click', () => activatePreset(preset.id));
+    presetLiveBar.appendChild(btn);
+  });
+}
+
+function renderPresetManager() {
+  if (!presetManagerList) return;
+  const presets = presetsState.presets || [];
+  if (presetCountBadge) {
+    presetCountBadge.textContent = `${presets.length} ${presets.length === 1 ? 'PRESET' : 'PRESETS'}`;
+  }
+  presetManagerList.innerHTML = '';
+  if (!presets.length) {
+    const empty = document.createElement('div');
+    empty.className = 'preset-empty';
+    empty.textContent = 'No presets saved yet. Set up your tone, enter a name above, and save it.';
+    presetManagerList.appendChild(empty);
+    return;
+  }
+
+  presets.forEach(preset => {
+    const row = document.createElement('div');
+    row.className = 'preset-row' + (preset.id === presetsState.active_id ? ' active' : '');
+
+    const info = document.createElement('div');
+    info.className = 'preset-row-info';
+    const name = document.createElement('div');
+    name.className = 'preset-row-name';
+    name.textContent = preset.name;
+    const summary = presetSummary(preset);
+    const meta = document.createElement('div');
+    meta.className = 'preset-row-meta';
+    const fxText = summary.slots.length ? summary.slots.map(s => s.name).join(', ') : 'No plugins';
+    const cabMode = (preset.cab_mode || 'auto').toUpperCase();
+    const inGain = preset.dsp && preset.dsp.input_level !== undefined ? preset.dsp.input_level : 0;
+    const outGain = preset.dsp && preset.dsp.output_level !== undefined ? preset.dsp.output_level : 0;
+    meta.textContent = `${summary.model} • ${cabMode} cab • ${fxText} • In ${inGain} / Out ${outGain} dB`;
+    info.appendChild(name);
+    info.appendChild(meta);
+
+    const actions = document.createElement('div');
+    actions.className = 'preset-row-actions';
+
+    const makeBtn = (label, cls, handler) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'btn-preset-action' + (cls ? ' ' + cls : '');
+      b.textContent = label;
+      b.disabled = presetSwitching;
+      b.addEventListener('click', handler);
+      actions.appendChild(b);
+    };
+    makeBtn('LOAD', 'load', () => activatePreset(preset.id));
+    makeBtn('OVERWRITE', '', () => overwritePreset(preset));
+    makeBtn('RENAME', '', () => renamePreset(preset));
+    makeBtn('DELETE', 'danger', () => deletePreset(preset));
+
+    row.appendChild(info);
+    row.appendChild(actions);
+    presetManagerList.appendChild(row);
+  });
+}
+
+async function loadPresets() {
+  try {
+    const res = await fetch(API.presets);
+    if (!res.ok) return;
+    const data = await res.json();
+    presetsState = {
+      presets: data.presets || [],
+      active_id: data.active_id || null
+    };
+    renderPresetLiveBar();
+    renderPresetManager();
+  } catch (err) {
+    console.error('Failed to load presets:', err);
+  }
+}
+
+function suggestedPresetName() {
+  const model = currentStatus && currentStatus.current_model && currentStatus.current_model.filename;
+  return model ? `${model.replace(/\.nam$/i, '')} Preset` : 'My Preset';
+}
+
+async function saveCurrentTone(presetId, rawName) {
+  const name = (rawName || '').trim();
+  if (!name) {
+    showPresetMessage('Enter a preset name first.', true);
+    if (inputPresetName) inputPresetName.focus();
+    return;
+  }
+  try {
+    const payload = presetId ? { id: presetId, name } : { name };
+    const data = await presetRequest(API.presetSave, payload);
+    presetsState = {
+      presets: data.presets || [],
+      active_id: data.active_id || null
+    };
+    renderPresetLiveBar();
+    renderPresetManager();
+    showPresetMessage(`Saved "${data.preset && data.preset.name ? data.preset.name : name}".`, false);
+    if (inputPresetName) inputPresetName.value = '';
+  } catch (err) {
+    showPresetMessage(err.message || 'Save failed', true);
+    window.alert(err.message || 'Save failed');
+  }
+}
+
+function promptSaveCurrentLive() {
+  const name = window.prompt('Save current tone as a new preset. Name:', suggestedPresetName());
+  if (name === null) return;
+  saveCurrentTone(null, name);
+}
+
+async function overwritePreset(preset) {
+  if (!window.confirm(`Overwrite "${preset.name}" with the current tone?`)) return;
+  await saveCurrentTone(preset.id, preset.name);
+}
+
+async function renamePreset(preset) {
+  const name = window.prompt('New preset name:', preset.name);
+  if (name === null) return;
+  try {
+    const data = await presetRequest(API.presetRename, { id: preset.id, name });
+    presetsState = {
+      presets: data.presets || [],
+      active_id: data.active_id || null
+    };
+    renderPresetLiveBar();
+    renderPresetManager();
+    showPresetMessage('Preset renamed.', false);
+  } catch (err) {
+    showPresetMessage(err.message || 'Rename failed', true);
+    window.alert(err.message || 'Rename failed');
+  }
+}
+
+async function deletePreset(preset) {
+  if (!window.confirm(`Delete preset "${preset.name}"?`)) return;
+  try {
+    const data = await presetRequest(API.presetDelete, { id: preset.id });
+    presetsState = {
+      presets: data.presets || [],
+      active_id: data.active_id || null
+    };
+    renderPresetLiveBar();
+    renderPresetManager();
+    showPresetMessage('Preset deleted.', false);
+  } catch (err) {
+    showPresetMessage(err.message || 'Delete failed', true);
+    window.alert(err.message || 'Delete failed');
+  }
+}
+
+async function waitForPresetModel(expectedModel, timeoutMs) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    await new Promise(resolve => setTimeout(resolve, 350));
+    try {
+      const res = await fetch(API.status);
+      if (!res.ok) continue;
+      const data = await res.json();
+      if (data.jack_running && data.rig_running && data.current_model && data.current_model.path) {
+        if (!expectedModel || data.current_model.path === expectedModel) {
+          return true;
+        }
+      }
+    } catch (err) {}
+  }
+  return false;
+}
+
+async function activatePreset(id) {
+  if (presetSwitching) return;
+  const preset = (presetsState.presets || []).find(p => p.id === id);
+  if (!preset) return;
+  presetSwitching = true;
+  setPresetStatus(`LOADING ${preset.name.toUpperCase()}...`);
+  setPresetControlsDisabled(true);
+  try {
+    const data = await presetRequest(API.presetActivate, { id });
+    if (data.restarting) {
+      setPresetStatus('RESTARTING RIG...');
+      await waitForPresetModel(data.model, 20000);
+      // Give the rig recovery step time to load the pedalboard and routing.
+      await new Promise(resolve => setTimeout(resolve, 1500));
+    }
+    await Promise.all([loadPresets(), loadModels(), loadIrs(), loadPedalboard(), updateStatus()]);
+  } catch (err) {
+    console.error('Preset activation failed:', err);
+    showPresetMessage(err.message || 'Preset switch failed', true);
+    window.alert(err.message || 'Preset switch failed');
+  } finally {
+    presetSwitching = false;
+    setPresetControlsDisabled(false);
+    setPresetStatus('');
+  }
+}
+
+if (btnPresetSaveLive) {
+  btnPresetSaveLive.addEventListener('click', promptSaveCurrentLive);
+}
+if (btnPresetSaveNew) {
+  btnPresetSaveNew.addEventListener('click', () => saveCurrentTone(null, inputPresetName ? inputPresetName.value : ''));
+}
+if (inputPresetName) {
+  inputPresetName.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      saveCurrentTone(null, inputPresetName.value);
+    }
+  });
+}
+
+// Tabs: LIVE, PRESETS, LIBRARY, SETUP
+const tabButtons = document.querySelectorAll('.rack-tab-btn');
+const tabSections = document.querySelectorAll('.tab-section');
+function switchTab(tab) {
+  tabButtons.forEach(btn => {
+    const active = btn.dataset.tab === tab;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+  tabSections.forEach(section => {
+    section.hidden = section.dataset.tab !== tab;
+  });
+  if (tab === 'live') syncAllKnobsVisuals();
+}
+tabButtons.forEach(btn => {
+  btn.addEventListener('click', () => switchTab(btn.dataset.tab || 'live'));
+});
+
 // Init
+switchTab('live');
 loadModels();
 loadIrs();
 loadDevices();
@@ -2943,13 +3387,16 @@ renderMetroDots();
 updateMetroUI();
 loadPluginCatalog();
 loadPedalboard();
+loadPresets();
 updateStatus();
+connectMeter();
 setInterval(updateStatus, 4000);
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
     updateStatus();
     syncAllKnobsVisuals();
+    connectMeter();
   } else {
     Object.keys(pendingPedalParams).forEach(sid => {
       clearTimeout(pedalDebounceTimers[sid]);

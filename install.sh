@@ -36,11 +36,11 @@ if command -v apt-get >/dev/null 2>&1; then
     PKG_MGR="apt"
     echo -e "Detected ${GREEN}Debian/Ubuntu/Armbian (apt)${RESET}"
     apt-get update
-    apt-get install -y jackd2 libjack-jackd2-dev gcc make jalv jconvolver aj-snapshot sox python3 curl alsa-utils
+    apt-get install -y jackd2 libjack-jackd2-dev gcc make jalv jconvolver aj-snapshot sox python3 curl alsa-utils liblilv-dev lv2-dev libreadline-dev
 elif command -v dnf >/dev/null 2>&1; then
     PKG_MGR="dnf"
     echo -e "Detected ${GREEN}Fedora/RHEL/CentOS (dnf)${RESET}"
-    dnf install -y jack-audio-connection-kit jack-audio-connection-kit-devel gcc make jalv sox python3 curl alsa-utils
+    dnf install -y jack-audio-connection-kit jack-audio-connection-kit-devel gcc make jalv sox python3 curl alsa-utils lilv-devel lv2-devel readline-devel
     # Check for jconvolver / aj-snapshot on Fedora
     if ! command -v jconvolver >/dev/null 2>&1; then
         echo -e "${YELLOW}Notice: jconvolver may need to be installed from RPM Fusion or compiled.${RESET}"
@@ -48,12 +48,26 @@ elif command -v dnf >/dev/null 2>&1; then
 elif command -v pacman >/dev/null 2>&1; then
     PKG_MGR="pacman"
     echo -e "Detected ${GREEN}Arch Linux/Manjaro (pacman)${RESET}"
-    pacman -Sy --noconfirm jack2 gcc make jalv sox python curl alsa-utils
+    pacman -Sy --noconfirm jack2 gcc make jalv sox python curl alsa-utils lilv lv2 readline
     if ! command -v jconvolver >/dev/null 2>&1; then
         echo -e "${YELLOW}Notice: jconvolver and aj-snapshot can be installed via AUR (e.g. yay -S jconvolver aj-snapshot).${RESET}"
     fi
 else
     echo -e "${RED}Unknown package manager. Please ensure jack2, jalv, jconvolver, and sox are installed.${RESET}"
+fi
+
+# mod-host is the headless LV2 pedal host. Build it if the distro has no package.
+if ! command -v mod-host >/dev/null 2>&1; then
+    echo -e "${YELLOW}mod-host not found. Building it from source...${RESET}"
+    MODHOST_BUILD_DIR=$(mktemp -d)
+    if curl -fsSL https://github.com/mod-audio/mod-host/archive/refs/heads/master.tar.gz | tar xz -C "$MODHOST_BUILD_DIR"; then
+        make -C "$MODHOST_BUILD_DIR/mod-host-master"
+        make -C "$MODHOST_BUILD_DIR/mod-host-master" install
+    else
+        echo -e "${RED}Error: could not download mod-host. Install it manually and re-run.${RESET}" >&2
+        exit 1
+    fi
+    rm -rf "$MODHOST_BUILD_DIR"
 fi
 
 # ------------------------------------------------------------------------------
@@ -129,6 +143,20 @@ if [ -f "${INSTALL_DIR}/src/metronome.c" ]; then
     }
 fi
 
+if [ -f "${INSTALL_DIR}/src/meter.c" ]; then
+    echo -e "Compiling JACK output level meter..."
+    gcc -O2 "${INSTALL_DIR}/src/meter.c" -o "${INSTALL_DIR}/bin/jnam-meter" -ljack -lm -lpthread || {
+        echo -e "${YELLOW}Warning: Failed to compile meter binary. Continuing...${RESET}"
+    }
+fi
+
+if [ -f "${INSTALL_DIR}/src/nam_host.c" ]; then
+    echo -e "Compiling fast NAM LV2 host..."
+    gcc -O2 "${INSTALL_DIR}/src/nam_host.c" -o "${INSTALL_DIR}/bin/jnam-nam" -ljack -ldl -lpthread -lm || {
+        echo -e "${YELLOW}Warning: Failed to compile NAM host. jalv fallback will be used.${RESET}"
+    }
+fi
+
 # Deploy the Rust web controller binary
 WEB_SERVER_BIN=""
 if [ -x "${SCRIPT_DIR}/bin/jnam-web" ]; then
@@ -152,6 +180,8 @@ chmod +x "${INSTALL_DIR}/bin/jnam"
 [ -f "${INSTALL_DIR}/bin/jnam-tuner" ] && chmod +x "${INSTALL_DIR}/bin/jnam-tuner"
 [ -f "${INSTALL_DIR}/bin/jnam-tone" ] && chmod +x "${INSTALL_DIR}/bin/jnam-tone"
 [ -f "${INSTALL_DIR}/bin/jnam-metronome" ] && chmod +x "${INSTALL_DIR}/bin/jnam-metronome"
+[ -f "${INSTALL_DIR}/bin/jnam-meter" ] && chmod +x "${INSTALL_DIR}/bin/jnam-meter"
+[ -f "${INSTALL_DIR}/bin/jnam-nam" ] && chmod +x "${INSTALL_DIR}/bin/jnam-nam"
 chmod +x "${INSTALL_DIR}/scripts/"*.sh
 
 # Symlink global CLI binary
@@ -165,6 +195,12 @@ if [ -f "${INSTALL_DIR}/bin/jnam-tone" ]; then
 fi
 if [ -f "${INSTALL_DIR}/bin/jnam-metronome" ]; then
     ln -sf "${INSTALL_DIR}/bin/jnam-metronome" /usr/local/bin/jnam-metronome
+fi
+if [ -f "${INSTALL_DIR}/bin/jnam-meter" ]; then
+    ln -sf "${INSTALL_DIR}/bin/jnam-meter" /usr/local/bin/jnam-meter
+fi
+if [ -f "${INSTALL_DIR}/bin/jnam-nam" ]; then
+    ln -sf "${INSTALL_DIR}/bin/jnam-nam" /usr/local/bin/jnam-nam
 fi
 
 # ------------------------------------------------------------------------------
@@ -222,6 +258,6 @@ echo -e "\n${BOLD}${GREEN}======================================================
 echo -e "${BOLD}${GREEN}        JNAM Installation Completed Successfully!     ${RESET}"
 echo -e "${BOLD}${GREEN}======================================================${RESET}"
 echo -e "  CLI Tool:      ${CYAN}jnam status${RESET} (or ${CYAN}jnam --help${RESET})"
-echo -e "  Web Interface: ${CYAN}http://localhost:8080/${RESET} or ${CYAN}http://$(hostname -I | awk '{print $1}'):8080/${RESET}"
+echo -e "  Web Interface: ${CYAN}http://localhost:80/${RESET} or ${CYAN}http://$(hostname -I | awk '{print $1}'):80/${RESET}"
 echo -e "  Data Folder:   ${CYAN}${DATA_DIR}${RESET} (Models & IRs)"
 echo -e ""

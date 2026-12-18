@@ -34,6 +34,7 @@ pub struct CpuCache {
     pub last_checked: Instant,
     pub jalv_cpu: f64,
     pub jackd_cpu: f64,
+    pub modhost_cpu: f64,
 }
 
 pub struct AppState {
@@ -44,6 +45,8 @@ pub struct AppState {
     pub dsp: Mutex<DspState>,
     pub metronome_state: Mutex<MetronomeState>,
     pub cpu_cache: Mutex<CpuCache>,
+    /// Broadcast channel for live output meter frames.
+    pub meter_tx: tokio::sync::broadcast::Sender<String>,
     /// Serializes all state changes that touch pedalboard files and JACK routing.
     pub control: Mutex<()>,
 }
@@ -59,6 +62,8 @@ impl AppState {
             .and_then(|s| serde_json::from_str::<MetronomeState>(&s).ok())
             .unwrap_or_default();
 
+        let (meter_tx, _) = tokio::sync::broadcast::channel::<String>(16);
+
         Self {
             pedalboard: Arc::new(PedalboardManager::new()),
             metronome: Arc::new(MetronomeManager::new()),
@@ -69,7 +74,9 @@ impl AppState {
                 last_checked: Instant::now() - std::time::Duration::from_secs(10),
                 jalv_cpu: 0.0,
                 jackd_cpu: 0.0,
+                modhost_cpu: 0.0,
             }),
+            meter_tx,
             control: Mutex::new(()),
             config,
         }
@@ -196,12 +203,13 @@ impl AppState {
         fx
     }
 
-    pub fn get_cpu_telemetry(&self) -> (f64, f64) {
+    pub fn get_cpu_telemetry(&self) -> (f64, f64, f64) {
         let mut guard = self.cpu_cache.lock().unwrap();
         if guard.last_checked.elapsed().as_secs() > 5 {
             guard.last_checked = Instant::now();
             let mut jalv_cpu = 0.0;
             let mut jackd_cpu = 0.0;
+            let mut modhost_cpu = 0.0;
             if let Ok(output) = Command::new("ps").args(["-eo", "comm,%cpu"]).output() {
                 let text = String::from_utf8_lossy(&output.stdout);
                 for line in text.lines() {
@@ -209,10 +217,12 @@ impl AppState {
                     if parts.len() >= 2 {
                         let comm = parts[0];
                         if let Ok(cpu) = parts[1].parse::<f64>() {
-                            if comm.contains("jalv") {
-                                jalv_cpu = cpu;
+                            if comm.contains("jalv") || comm.contains("jnam-nam") {
+                                jalv_cpu += cpu;
                             } else if comm.contains("jackd") {
-                                jackd_cpu = cpu;
+                                jackd_cpu += cpu;
+                            } else if comm.contains("mod-host") {
+                                modhost_cpu += cpu;
                             }
                         }
                     }
@@ -220,13 +230,14 @@ impl AppState {
             }
             guard.jalv_cpu = jalv_cpu;
             guard.jackd_cpu = jackd_cpu;
+            guard.modhost_cpu = modhost_cpu;
         }
-        (guard.jalv_cpu, guard.jackd_cpu)
+        (guard.jalv_cpu, guard.jackd_cpu, guard.modhost_cpu)
     }
 
     pub fn get_full_status(&self) -> serde_json::Value {
         let jack_running = is_process_running("jackd");
-        let rig_running = is_process_running("jalv");
+        let rig_running = is_nam_running();
 
         let cur_m = get_current_model(&self.config.current_model);
         let cur_ir = get_current_ir(&self.config.current_ir);
@@ -237,7 +248,7 @@ impl AppState {
         let cur_dev = crate::audio::get_audio_device(&self.config.audio_dev_file);
         let cards = crate::audio::get_alsa_cards(&cur_dev);
         let hw_p = crate::audio::get_hardware_audio_params(&self.config.buffer_file);
-        let (jalv_cpu, jackd_cpu) = self.get_cpu_telemetry();
+        let (jalv_cpu, jackd_cpu, modhost_cpu) = self.get_cpu_telemetry();
 
         let model_meta = cur_m
             .as_ref()
@@ -256,19 +267,14 @@ impl AppState {
         let ir_fn = cur_ir.as_ref().and_then(|p| p.file_name()).map(|f| f.to_string_lossy().to_string());
         let ir_folder = cur_ir.as_ref().and_then(|p| p.parent()).and_then(|p| p.file_name()).map(|f| f.to_string_lossy().to_string());
 
-        let mut in_ports = Vec::new();
-        if in_chan == "both" || in_chan == "1" {
-            in_ports.push("system:capture_1");
+        let in_ports = crate::audio::input_ports(&in_chan);
+        let (capture_channels, playback_channels) = crate::audio::selected_channel_caps(&cards);
+        let mut conn_map = serde_json::Map::new();
+        conn_map.insert("nam:input".to_string(), serde_json::json!(in_ports));
+        for port in crate::audio::output_ports(&out_chan) {
+            conn_map.insert(port, serde_json::json!(["nam:output"]));
         }
-        if in_chan == "both" || in_chan == "2" {
-            in_ports.push("system:capture_2");
-        }
-
-        let connections = serde_json::json!({
-            "nam:input": in_ports,
-            "system:playback_1": ["nam:output"],
-            "system:playback_2": ["nam:output"]
-        });
+        let connections = serde_json::Value::Object(conn_map);
 
         let dsp = self.dsp.lock().unwrap().clone();
         let metronome = self.metronome_state.lock().unwrap().clone();
@@ -301,6 +307,8 @@ impl AppState {
                 "configured_device": cur_dev,
                 "input_channel": in_chan,
                 "output_channel": out_chan,
+                "capture_channels": capture_channels,
+                "playback_channels": playback_channels,
                 "available_cards": cards,
                 "buffer_size": hw_p.buffer_size,
                 "sample_rate": hw_p.sample_rate,
@@ -323,6 +331,7 @@ impl AppState {
             "telemetry": {
                 "jalv_cpu": jalv_cpu,
                 "jackd_cpu": jackd_cpu,
+                "modhost_cpu": modhost_cpu,
                 "routing": connections,
                 "buffer_size": hw_p.buffer_size,
                 "sample_rate": hw_p.sample_rate,
@@ -330,6 +339,10 @@ impl AppState {
             }
         })
     }
+}
+
+pub fn is_nam_running() -> bool {
+    is_process_running("jnam-nam") || is_process_running("jalv")
 }
 
 pub fn is_process_running(proc_name: &str) -> bool {

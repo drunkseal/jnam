@@ -3,9 +3,12 @@
 High-performance, asynchronous web controller for the JNAM real-time guitar audio rig, built with Axum and Tokio.
 
 ## Features
-- Fully asynchronous REST API and Server-Sent Events (SSE) for the tuner.
+- Fully asynchronous REST API and WebSocket streams for the tuner and output level meter.
 - Non-blocking named FIFO parameter streaming to real-time audio threads.
-- Modular LV2 pedalboard manager with dynamic `jalv` lifecycle management pinned to CPU cores.
+- WebSocket live input and output level meters backed by the lightweight `jnam-meter` JACK client.
+- Preset storage and one-tap activation for model, cabinet IR, pedalboard, and gain/quality state.
+- Fast in-process model switching with two preloaded NAM models in `jnam-nam` (no NAM process restart).
+- Modular LV2 pedalboard manager using `mod-host` for live bypass and parameter control, pinned to CPU cores.
 - Zero-copy / low-overhead ALSA card detection and telemetry.
 - Ultra-low memory footprint (~2 MB vs ~65 MB with Python).
 
